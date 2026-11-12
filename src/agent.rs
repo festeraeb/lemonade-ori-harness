@@ -595,7 +595,9 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     // original job without this run's diagnosis (blocker_review.rs on the board).
     let mut blocker_id: Option<String> = None;
     if let (Some((text, kind, _)), learn::CheckOutcome::Passed, true) = (answer.as_ref(), &check, req.post) {
-        if kind == "blocker" {
+        // A blind reviewer's blocker is its opinion on someone else's blocker (the waker records it);
+        // declaring it again would leave a duplicate open blocker for every review.
+        if kind == "blocker" && !req.agent.ends_with("-blind") {
             let ev: Vec<String> = trace.iter().rev().filter_map(|t| t.get("check")).take(1)
                 .map(|c| format!("$ {}\n{}", c["cmd"].as_str().unwrap_or(""), c["observation"].as_str().unwrap_or("").chars().take(1500).collect::<String>()))
                 .collect();
