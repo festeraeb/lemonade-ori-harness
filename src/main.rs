@@ -2,6 +2,7 @@ mod agent;
 mod auth;
 mod bench;
 mod hardware;
+mod learn;
 mod llm;
 mod mcp;
 mod mode;
@@ -82,6 +83,13 @@ struct Args {
     #[arg(long, default_value = "~/.local/share/ori/runs", env = "ORI_RUNS_DIR", help = "One JSON transcript per agent run")]
     runs_dir: String,
 
+    #[arg(long, default_value = "", env = "ORI_LEARN_DIR", help = "Lessons and grades (default: <runs-dir>-learn)")]
+    learn_dir: String,
+
+    #[arg(long, default_value = "", env = "ORI_REFLECT_MODEL",
+        help = "Teacher model that writes each run's lesson, as <upstream>:<model> (e.g. nim:minimaxai/minimax-m3.1-flash); empty = the run's own model")]
+    reflect_model: String,
+
     #[arg(long, default_value_t = 2, env = "ORI_MAX_RUNS", help = "Agent runs at once; more wait")]
     max_runs: usize,
 
@@ -137,6 +145,14 @@ impl AppState {
         tokens.tier(headers).ok_or((StatusCode::UNAUTHORIZED, Json(json!({"error": "missing or unknown bearer token"}))))
     }
 
+    fn learn_dir(&self) -> String {
+        if self.args.learn_dir.trim().is_empty() {
+            format!("{}-learn", site::expand(&self.args.runs_dir).trim_end_matches('/'))
+        } else {
+            site::expand(&self.args.learn_dir)
+        }
+    }
+
     fn agent_config(&self) -> agent::Config {
         agent::Config {
             lemonade: self.args.lemonade_url.clone(),
@@ -145,6 +161,8 @@ impl AppState {
             buzz: self.args.buzz_url.clone(),
             skills_dir: site::expand(&self.args.skills_dir),
             runs_dir: site::expand(&self.args.runs_dir),
+            learn_dir: self.learn_dir(),
+            reflect: self.args.reflect_model.split_once(':').map(|(u, m)| (u.trim().to_string(), m.trim().to_string())).filter(|(u, m)| !u.is_empty() && !m.is_empty()),
             default_model: self.args.agent_model.clone(),
             action_models: self.args.action_models.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             max_agents: max_agents(self.args.max_agents),
@@ -228,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(handle_mcp))
         .route("/agent/run", post(handle_agent_run))
         .route("/agent/runs", get(handle_agent_runs))
+        .route("/agent/lessons", get(handle_agent_lessons))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/models", get(handle_models))
         .route("/models", get(handle_models))
@@ -317,6 +336,24 @@ async fn handle_agent_run(
             (StatusCode::BAD_GATEWAY, Json(json!({"status": "error", "error": e}))).into_response()
         }
     }
+}
+
+/// What the rooms have learned: active and retired lessons with their records, and each room's
+/// mean reward over its graded runs.
+async fn handle_agent_lessons(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = state.tier(&headers) {
+        return e.into_response();
+    }
+    let store = learn::Store::new(state.learn_dir());
+    let grades = store.grades();
+    let mut rooms: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+    for g in &grades {
+        let e = rooms.entry(g.room.clone()).or_default();
+        e.0 += 1;
+        e.1 += g.reward;
+    }
+    let rooms: Value = rooms.into_iter().map(|(r, (n, s))| (r, json!({"graded_runs": n, "mean_reward": s / n as f64}))).collect::<serde_json::Map<_, _>>().into();
+    Json(json!({"rooms": rooms, "lessons": store.lessons()})).into_response()
 }
 
 /// The latest run transcripts' summaries, newest first.

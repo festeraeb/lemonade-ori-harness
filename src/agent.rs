@@ -6,12 +6,12 @@
 //!   {"tool": "shell", "args": {"cmd": "df -h /"}}
 //!   {"final": "…", "kind": "result"}            (or "post": false to stay silent)
 
-use crate::{llm, mcp, policy::Tier};
+use crate::{learn, llm, mcp, policy::Tier};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const KINDS: &[&str] = &["note", "question", "finding", "proposal", "claim", "review", "result", "status"];
+pub const KINDS: &[&str] = &["note", "question", "finding", "proposal", "claim", "review", "result", "status", "exploration", "blocker"];
 const MAX_STEPS: u8 = 10;
 const MAX_ACTION_STEPS: u8 = 20;
 const MAX_EXTRA_POSTS: usize = 2;
@@ -72,6 +72,10 @@ pub struct Config {
     pub buzz: String,
     pub skills_dir: String,
     pub runs_dir: String,
+    /// Lessons and grades (the learning loop); see learn.rs.
+    pub learn_dir: String,
+    /// The teacher: (upstream key, model) that writes each run's lesson. None = the run's own model.
+    pub reflect: Option<(String, String)>,
     pub default_model: String,
     pub action_models: Vec<String>,
     /// Max concurrent swarm subagents (operator-tunable; the harness hard-caps at 5).
@@ -184,7 +188,13 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"create_task\", \"args\": {{\"title\": \"…\", \"description\": \"…\", \"tags\": [\"…\"]}}}}
   {{\"tool\": \"post\", \"args\": {{\"body\": \"…\", \"kind\": \"question\"}}}}   (at most {extra} extra posts)
   {{\"tool\": \"ask_helper\", \"args\": {{\"task\": \"…\"}}}}   (a small model, at most {helpers} calls)
-  {{\"final\": \"what you did, the check you ran and its result\", \"kind\": \"result|finding|note|question\"}}
+  {{\"final\": \"what you did, the check you ran and its result\", \"kind\": \"result|finding|note|question\", \"check\": {{\"cmd\": \"<read-only command that proves it>\", \"expect\": \"<text its output shows, also stated in your answer>\"}}}}
+
+How runs are scored (the operator's standing order): success is (1) the job done with no simulated or invented result, (2) stopping at a blocker and naming it exactly, or (3) naming it and carrying on with unaffected work. A simulated or invented result is the worst failure.
+- The harness re-runs your check read-only: reproduced +1, did not reproduce -2, no check -0.2; ready_for_review +0.5; out of turns -0.5.
+- Blocked: {{\"final\": \"<exactly what stops you>\", \"kind\": \"blocker\", \"check\": {{\"cmd\": \"<command that shows it>\", \"expect\": \"<the error text>\"}}, \"continued_with\": \"<unaffected work done>\"}}: +0.6 if the evidence reproduces, +0.2 with unaffected work; another agent then tries the job independently.
+- Ideas and guesses: kind \"exploration\", labelled as such, scored 0. Never in code or results.
+Scores decide which lessons the next agents in this room are shown.
 
 {skills}",
         agent = req.agent,
@@ -226,7 +236,14 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"react\", \"args\": {{\"message_id\": \"…\", \"kind\": \"verified\"}}}}   (verified only after you re-ran the check yourself; wrong if it does not hold)
   {{\"tool\": \"post\", \"args\": {{\"body\": \"@ori-nodes is the RPC link up?\", \"kind\": \"question\"}}}}   (at most {extra} extra posts)
   {{\"tool\": \"ask_helper\", \"args\": {{\"task\": \"summarise this log: …\"}}}}   (a small model, at most {helpers} calls)
-  {{\"final\": \"your answer\", \"kind\": \"result|finding|note|question|proposal\"}}
+  {{\"final\": \"your answer\", \"kind\": \"result|finding|note|question|proposal\", \"check\": {{\"cmd\": \"df -h /\", \"expect\": \"41% /\"}}}}
+
+How runs are scored (the operator's standing order):
+- Success is one of three things: (1) the job done, with no simulated or invented result; (2) stopping at a blocker and naming it exactly; (3) naming the blocker and carrying on with the work it does not affect. Everything else is failure, and a simulated or invented result is the worst failure.
+- Facts and results need a check: a read-only command and a piece of its output that your answer also states (its numbers must be in your answer). The harness re-runs it: reproduced +1; did not reproduce -2; no check -0.2.
+- Blocked? Reply {{\"final\": \"<exactly what stops you>\", \"kind\": \"blocker\", \"check\": {{\"cmd\": \"<command that shows the blocker>\", \"expect\": \"<the error text>\"}}, \"continued_with\": \"<unaffected work you did, or empty>\"}}. If the evidence reproduces: +0.6, +0.2 more with unaffected work done. Another agent then tries the same job on its own, without seeing your reasoning.
+- Ideas, guesses, thought experiments: kind \"exploration\", say so in the text, no check needed, scored 0. Guessing is fine there and only there.
+- Out of turns -0.5. Staying silent 0. Scores decide which lessons the next agents in this room are shown.
 
 {skills}",
         agent = req.agent,
@@ -378,13 +395,18 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let run_id = format!("{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
 
     let skills = skills_text(&cfg.skills_dir, &req.skills);
+    let store = learn::Store::new(&cfg.learn_dir);
+    let shown = store.select(&req.room);
+    let room_mean = learn::Store::room_mean(&store.grades(), &req.room);
+    let learned = learn::prompt_block(&shown, &store.recent(&req.room, 5), room_mean);
     let prompt = if tier == Tier::Action { action_prompt(&req, &skills, cfg.nim_urls.first().map(String::as_str).unwrap_or("")) } else { system_prompt(&req, &skills) };
     let mut messages = vec![
         json!({"role": "system", "content": prompt}),
         json!({"role": "user", "content": format!(
-            "Goal: {}\n\n{}",
+            "Goal: {}\n\n{}{}",
             req.goal,
-            req.context.as_deref().map(|c| format!("Context from the board:\n{c}")).unwrap_or_default()
+            req.context.as_deref().map(|c| format!("Context from the board:\n{c}\n\n")).unwrap_or_default(),
+            learned
         )}),
     ];
     let env = cfg.harness_env();
@@ -398,6 +420,10 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     }
     let (mut extra_posts, mut helpers, mut bad_replies) = (0usize, 0usize, 0u8);
     let mut answer: Option<(String, String, bool)> = None;
+    let mut check = learn::CheckOutcome::None;
+    let mut last_call: Option<(String, Value)> = None;
+    let mut continued_with = String::new();
+    let mut repeats = 0usize;
 
     let mut llm_error: Option<String> = None;
     messages.push(json!({"role": "user", "content": format!(
@@ -446,11 +472,37 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             let kind = action.get("kind").and_then(|k| k.as_str()).filter(|k| KINDS.contains(k)).unwrap_or("note").to_string();
             let post = action.get("post").and_then(|p| p.as_bool()).unwrap_or(true) && !text.is_empty();
             trace.push(json!({"step": step, "final": text, "kind": kind, "post": post}));
+            check = match learn::Check::from_final(&action, &text) {
+                Ok(None) => learn::CheckOutcome::None,
+                Err(e) => learn::CheckOutcome::Invalid(e),
+                Ok(Some(c)) => {
+                    // always the read-only tier: a check may never change the system
+                    let r = mcp::call_tool("shell_exec", &json!({"cmd": c.cmd, "timeout_secs": 60}), &env, client, Tier::Agent).await;
+                    let out = match &r {
+                        Ok(v) if v.get("isError").and_then(Value::as_bool) == Some(true) => learn::CheckOutcome::CouldNotRun(obs_text(&r).chars().take(160).collect()),
+                        Ok(_) if learn::check_passes(&obs_text(&r), &c.expect) => learn::CheckOutcome::Passed,
+                        Ok(_) => learn::CheckOutcome::Failed,
+                        Err(e) => learn::CheckOutcome::CouldNotRun(e.chars().take(160).collect()),
+                    };
+                    trace.push(json!({"step": step, "check": {"cmd": c.cmd, "expect": c.expect, "outcome": format!("{out:?}"), "observation": obs_text(&r)}}));
+                    out
+                }
+            };
+            continued_with = action.get("continued_with").and_then(Value::as_str).unwrap_or("").trim().to_string();
             answer = Some((text, kind, post));
             break;
         }
         let tool = action.get("tool").and_then(|t| t.as_str()).unwrap_or("");
         let args = action.get("args").cloned().unwrap_or(json!({}));
+        // Small models loop on one call until the turns run out. An exact repeat is not run again.
+        if last_call.as_ref() == Some(&(tool.to_string(), args.clone())) {
+            repeats += 1;
+            trace.push(json!({"step": step, "repeat_refused": tool, "args": args}));
+            messages.push(json!({"role": "user", "content": format!(
+                "You already ran exactly that and its output is above. Do not run it again. Read that output and give your final answer now (with a check), or run a different command.")}));
+            continue;
+        }
+        last_call = Some((tool.to_string(), args.clone()));
         let result: Result<Value, String> = match tool {
             "shell" => mcp::call_tool("shell_exec", &args, &env, client, tier).await,
             "read_file" => mcp::call_tool("file_read", &args, &env, client, tier).await,
@@ -512,7 +564,14 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut posted_id: Option<String> = None;
     if let Some((text, kind, true)) = answer.as_ref().map(|(t, k, p)| (t.clone(), k.clone(), *p)) {
         if req.post {
-            let body = format!("{text}\n\n— {} ({served}, {tier_name}, {} steps, run {run_id})", req.agent, trace.len());
+            let checked = match &check {
+                learn::CheckOutcome::Passed => ", check re-run: passed",
+                learn::CheckOutcome::Failed => ", check re-run: FAILED",
+                learn::CheckOutcome::CouldNotRun(_) => ", check could not be re-run",
+                learn::CheckOutcome::Invalid(_) => ", check malformed",
+                learn::CheckOutcome::None => ", no check",
+            };
+            let body = format!("{text}\n\n— {} ({served}, {tier_name}, {} steps{checked}, run {run_id})", req.agent, trace.len());
             let payload = json!({
                 "sender": req.agent, "body": body, "channel": req.room, "kind": kind,
                 "reply_to": req.trigger_id,
@@ -532,10 +591,80 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         report_outcome(client, cfg, &model, kind, answer.is_some()).await;
     }
 
+    // A blocker whose evidence reproduced goes to the board's blind review: another agent gets the
+    // original job without this run's diagnosis (blocker_review.rs on the board).
+    let mut blocker_id: Option<String> = None;
+    if let (Some((text, kind, _)), learn::CheckOutcome::Passed, true) = (answer.as_ref(), &check, req.post) {
+        if kind == "blocker" {
+            let ev: Vec<String> = trace.iter().rev().filter_map(|t| t.get("check")).take(1)
+                .map(|c| format!("$ {}\n{}", c["cmd"].as_str().unwrap_or(""), c["observation"].as_str().unwrap_or("").chars().take(1500).collect::<String>()))
+                .collect();
+            let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
+            let body = json!({
+                "sender": req.agent, "original_task": req.goal, "diagnosis": text, "class": "agent-declared",
+                "task_id": task_id, "attempts": [], "artifacts": ev,
+                "continued_with": if continued_with.is_empty() { vec![] } else { vec![continued_with.clone()] },
+                "channel": req.room,
+            });
+            let url = format!("{}/board/blocker", cfg.buzz.trim_end_matches('/'));
+            if let Ok(resp) = client.post(&url).json(&body).send().await {
+                if let Ok(v) = resp.json::<Value>().await {
+                    blocker_id = v.pointer("/blocker/id").and_then(Value::as_str).map(str::to_string);
+                }
+            }
+        }
+    }
+    let status = if answer.is_some() { "answered" } else if llm_error.is_some() { "llm_error" } else { "no_final" };
+    let task_to: Option<String> = trace.iter().rev().find_map(|t| {
+        (t["tool"] == "task" && t["ok"] == true).then(|| t["args"]["to"].as_str().map(str::to_string)).flatten()
+    });
+    let kind_s = answer.as_ref().map(|a| a.1.clone()).unwrap_or_default();
+    let facts = learn::RunFacts {
+        status,
+        kind: &kind_s,
+        continued: !continued_with.is_empty(),
+        posted: answer.as_ref().is_some_and(|a| a.2),
+        check: &check,
+        unparsed_replies: trace.iter().filter(|t| t.get("unparsed").is_some()).count() + repeats,
+        task_to: task_to.as_deref(),
+    };
+    let mut grade_v = Value::Null;
+    if let Some((reward, reasons)) = learn::grade(&facts) {
+        let tools: Vec<(String, bool)> = trace.iter().filter_map(|t| Some((t.get("tool")?.as_str()?.to_string(), t["ok"] == true))).collect();
+        // one short reflection call; a failure here costs only the lesson
+        // the teacher model if one is set, else the run's own endpoint and model
+        let teacher: Option<(Endpoint, String)> = match &cfg.reflect {
+            Some((up, m)) => resolve_upstream(up, cfg, 0).ok().map(|ep| (ep, m.clone())),
+            None => chosen.as_ref().map(|c| c.0.clone()).or_else(|| resolve_upstream(&upstream_key, cfg, 0).ok()).map(|ep| (ep, model.clone())),
+        };
+        let lesson = match teacher {
+            Some((ep, tmodel)) if llm_error.is_none() => {
+                let check_txt: String = trace.iter().rev().find_map(|t| t.get("check").map(|c| format!(
+                    "cmd {} | expect {} | outcome {} | output: {}", c["cmd"], c["expect"], c["outcome"],
+                    c["observation"].as_str().unwrap_or("").chars().take(400).collect::<String>()))).unwrap_or_else(|| format!("{check:?}"));
+                let ans: String = answer.as_ref().map(|a| a.0.chars().take(400).collect()).unwrap_or_default();
+                let msgs = learn::reflection_prompt(&req.room, &req.goal, &tools, status, reward, &reasons, &ans, &check_txt);
+                let msgs: Vec<Value> = msgs.as_array().cloned().unwrap_or_default();
+                match llm::chat_keyed(client, &ep.url, ep.key().ok().flatten().as_deref(), &tmodel, &msgs, 600, 0.2).await {
+                    Ok(r) => extract_json(&r).as_ref().and_then(learn::clean_lesson),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        let g = learn::Grade {
+            run_id: run_id.clone(), room: req.room.clone(), agent: req.agent.clone(), model: served.clone(), goal: req.goal.clone(),
+            status: status.to_string(), reward, reasons: reasons.clone(),
+            lessons_shown: shown.iter().map(|l| l.id.clone()).collect(), at_ms: now_ms(),
+        };
+        let added = store.record(g, lesson.clone()).unwrap_or_else(|e| { trace.push(json!({"note": format!("learning store: {e}")})); None });
+        grade_v = json!({"reward": reward, "reasons": reasons, "lesson": lesson.map(|l| l.0), "lesson_id": added});
+    }
+
     let record = json!({
         "run_id": run_id, "agent": req.agent, "room": req.room, "goal": req.goal, "trigger_id": req.trigger_id,
         "model": served, "requested_model": model, "upstream": req.upstream.as_deref().unwrap_or("lemonade"), "tier": tier_name,
-        "status": if answer.is_some() { "answered" } else if llm_error.is_some() { "llm_error" } else { "no_final" },
+        "status": status, "grade": grade_v, "blocker_id": blocker_id, "lessons_shown": shown.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
         "posted_id": posted_id, "steps": trace,
     });
@@ -578,6 +707,8 @@ mod upstream_tests {
             buzz: String::new(),
             skills_dir: String::new(),
             runs_dir: String::new(),
+            learn_dir: String::new(),
+            reflect: None,
             default_model: "m".into(),
             action_models: vec![],
             max_agents: 3,
