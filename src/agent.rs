@@ -57,11 +57,25 @@ pub struct RunRequest {
     /// False: run and return the answer without posting it.
     #[serde(default = "yes")]
     pub post: bool,
+    /// Group sampling: run the same job separately on these extra models too (research tier only),
+    /// keep the best-scoring answer, post only that, and save winner/loser pairs as training data.
+    #[serde(default)]
+    pub group: Vec<GroupMember>,
     /// "research" (default: read and measure) or "action" (a shell with everything but root).
     /// Action is granted only to NIM models, models over 2B parameters, or models the operator lists.
     #[serde(default)]
     pub tier: Option<String>,
 }
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+pub struct GroupMember {
+    pub model: String,
+    #[serde(default)]
+    pub upstream: Option<String>,
+}
+
+/// Most attempts in one group, the request's own model included.
+const MAX_GROUP: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -354,7 +368,137 @@ async fn report_outcome(client: &reqwest::Client, cfg: &Config, model: &str, kin
         .await;
 }
 
+/// One job, or a group of separate attempts at it on several models (see RunRequest.group).
 pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Result<Value, String> {
+    if req.group.is_empty() || req.tier.as_deref() == Some("action") {
+        // Several agents acting on the same system at once would collide: action jobs run once.
+        return run_one(cfg, client, req).await;
+    }
+    valid_agent_name(&req.agent)?;
+    let own = GroupMember { model: req.model.clone().unwrap_or_else(|| cfg.default_model.clone()), upstream: req.upstream.clone() };
+    let mut members = vec![own];
+    for m in &req.group {
+        if !members.contains(m) && members.len() < MAX_GROUP {
+            members.push(m.clone());
+        }
+    }
+    let mut records: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for m in &members {
+        let mut r = req.clone();
+        r.post = false;
+        r.group = Vec::new();
+        r.model = Some(m.model.clone());
+        r.upstream = m.upstream.clone();
+        match run_one(cfg, client, r).await {
+            Ok(v) => records.push(v),
+            Err(e) => errors.push(format!("{}: {e}", m.model)),
+        }
+    }
+    let Some(best) = pick_best(&records) else {
+        return Err(format!("every attempt in the group failed: {}", errors.join("; ")));
+    };
+    let mut best = records[best].clone();
+    let summary: Vec<Value> = records.iter().map(|r| json!({
+        "run_id": r["run_id"], "model": r["model"], "status": r["status"], "reward": r["grade"]["reward"],
+    })).collect();
+    // Winner and losers on the same job: preference pairs for later fine-tuning.
+    let chosen = best["run_id"].as_str().unwrap_or("").to_string();
+    // only strictly worse attempts: a tie is not a preference
+    let best_reward = best["grade"]["reward"].as_f64().unwrap_or(f64::NEG_INFINITY);
+    let rejected: Vec<Value> = records.iter().filter(|r| r["run_id"] != best["run_id"] && r["grade"]["reward"].as_f64().is_some_and(|x| x < best_reward)).map(|r| json!({
+        "run_id": r["run_id"], "model": r["model"], "reward": r["grade"]["reward"]})).collect();
+    if best["grade"]["reward"].is_number() && !rejected.is_empty() {
+        let _ = learn::Store::new(&cfg.learn_dir).record_pair(&json!({
+            "room": req.room, "goal": req.goal, "chosen": {"run_id": chosen, "model": best["model"], "reward": best["grade"]["reward"]},
+            "rejected": rejected, "at_ms": now_ms() as u64,
+        }));
+    }
+    if req.post {
+        let note = format!("best of {}: {}", records.len(), records.iter().map(|r| format!(
+            "{} {}", r["model"].as_str().unwrap_or("?"), r["grade"]["reward"].as_f64().map(|x| format!("{x:+.1}")).unwrap_or_else(|| r["status"].as_str().unwrap_or("?").to_string()))).collect::<Vec<_>>().join(", "));
+        let (posted, blocker) = publish(cfg, client, &req, &best, Some(&note)).await?;
+        best["posted_id"] = json!(posted);
+        best["blocker_id"] = json!(blocker);
+        save_record(cfg, &best);
+    }
+    best["group"] = json!(summary);
+    best["group_errors"] = json!(errors);
+    Ok(best)
+}
+
+/// The best attempt: highest reward; an ungraded attempt (endpoint failure) only if nothing was graded;
+/// ties go to an answer over none, then to fewer steps.
+pub fn pick_best(records: &[Value]) -> Option<usize> {
+    let key = |r: &Value| {
+        let reward = r["grade"]["reward"].as_f64().unwrap_or(f64::NEG_INFINITY);
+        let answered = (r["status"] == "answered") as i32;
+        let steps = r["steps"].as_array().map(|a| a.len()).unwrap_or(usize::MAX);
+        (reward, answered, std::cmp::Reverse(steps))
+    };
+    (0..records.len()).max_by(|&a, &b| key(&records[a]).partial_cmp(&key(&records[b])).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+fn save_record(cfg: &Config, record: &Value) {
+    if std::fs::create_dir_all(&cfg.runs_dir).is_ok() {
+        let id = record["run_id"].as_str().unwrap_or("unknown");
+        let _ = std::fs::write(format!("{}/run-{id}.json", cfg.runs_dir), serde_json::to_string_pretty(record).unwrap_or_default());
+    }
+}
+
+/// Post a finished run's answer to the board (as a reply to its trigger), and send a blocker whose
+/// evidence reproduced to the board's blind review. Returns (posted message id, blocker id).
+async fn publish(cfg: &Config, client: &reqwest::Client, req: &RunRequest, record: &Value, note: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
+    let text = record["final"].as_str().unwrap_or("").to_string();
+    let kind = record["kind"].as_str().unwrap_or("note").to_string();
+    if text.is_empty() || record["post_wanted"] != true {
+        return Ok((None, None));
+    }
+    let outcome = record["check_outcome"].as_str().unwrap_or("None");
+    let checked = match outcome {
+        "Passed" => ", check re-run: passed",
+        "Failed" => ", check re-run: FAILED",
+        "CouldNotRun" => ", check could not be re-run",
+        "Invalid" => ", check malformed",
+        _ => ", no check",
+    };
+    let steps = record["steps"].as_array().map(|a| a.len()).unwrap_or(0);
+    let body = format!("{text}\n\n— {} ({}, {}, {steps} steps{checked}, run {}{})", req.agent, record["model"].as_str().unwrap_or("?"),
+        record["tier"].as_str().unwrap_or("?"), record["run_id"].as_str().unwrap_or("?"), note.map(|n| format!("; {n}")).unwrap_or_default());
+    let payload = json!({"sender": req.agent, "body": body, "channel": req.room, "kind": kind, "reply_to": req.trigger_id});
+    let url = format!("{}/board/message", cfg.buzz.trim_end_matches('/'));
+    let v: Value = client.post(&url).json(&payload).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+    let posted_id = v.pointer("/message/id").and_then(|i| i.as_str()).map(str::to_string);
+    if posted_id.is_none() {
+        return Err(format!("board refused the post: {v}"));
+    }
+    // A blind reviewer's blocker is its opinion on someone else's blocker (the waker records it);
+    // declaring it again would leave a duplicate open blocker for every review.
+    let mut blocker_id = None;
+    if kind == "blocker" && outcome == "Passed" && !req.agent.ends_with("-blind") {
+        let trace = record["steps"].as_array().cloned().unwrap_or_default();
+        let ev: Vec<String> = trace.iter().rev().filter_map(|t| t.get("check")).take(1)
+            .map(|c| format!("$ {}\n{}", c["cmd"].as_str().unwrap_or(""), c["observation"].as_str().unwrap_or("").chars().take(1500).collect::<String>()))
+            .collect();
+        let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
+        let cont = record["continued_with"].as_str().unwrap_or("");
+        let body = json!({
+            "sender": req.agent, "original_task": req.goal, "diagnosis": text, "class": "agent-declared",
+            "task_id": task_id, "attempts": [], "artifacts": ev,
+            "continued_with": if cont.is_empty() { vec![] } else { vec![cont.to_string()] },
+            "channel": req.room,
+        });
+        let url = format!("{}/board/blocker", cfg.buzz.trim_end_matches('/'));
+        if let Ok(resp) = client.post(&url).json(&body).send().await {
+            if let Ok(v) = resp.json::<Value>().await {
+                blocker_id = v.pointer("/blocker/id").and_then(Value::as_str).map(str::to_string);
+            }
+        }
+    }
+    Ok((posted_id, blocker_id))
+}
+
+async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Result<Value, String> {
     valid_agent_name(&req.agent)?;
     if req.goal.trim().is_empty() || req.room.trim().is_empty() {
         return Err("goal and room are required".into());
@@ -561,61 +705,11 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         messages.push(json!({"role": "user", "content": format!("Observation from {tool}:\n{obs}")}));
     }
 
-    let mut posted_id: Option<String> = None;
-    if let Some((text, kind, true)) = answer.as_ref().map(|(t, k, p)| (t.clone(), k.clone(), *p)) {
-        if req.post {
-            let checked = match &check {
-                learn::CheckOutcome::Passed => ", check re-run: passed",
-                learn::CheckOutcome::Failed => ", check re-run: FAILED",
-                learn::CheckOutcome::CouldNotRun(_) => ", check could not be re-run",
-                learn::CheckOutcome::Invalid(_) => ", check malformed",
-                learn::CheckOutcome::None => ", no check",
-            };
-            let body = format!("{text}\n\n— {} ({served}, {tier_name}, {} steps{checked}, run {run_id})", req.agent, trace.len());
-            let payload = json!({
-                "sender": req.agent, "body": body, "channel": req.room, "kind": kind,
-                "reply_to": req.trigger_id,
-            });
-            let url = format!("{}/board/message", cfg.buzz.trim_end_matches('/'));
-            let v: Value = client.post(&url).json(&payload).send().await.map_err(|e| e.to_string())?
-                .json().await.map_err(|e| e.to_string())?;
-            posted_id = v.pointer("/message/id").and_then(|i| i.as_str()).map(str::to_string);
-            if posted_id.is_none() {
-                return Err(format!("board refused the post: {v}"));
-            }
-        }
-    }
-
     if chosen.is_some() {
         let kind = req.kinds.first().map(String::as_str).unwrap_or("chat");
         report_outcome(client, cfg, &model, kind, answer.is_some()).await;
     }
 
-    // A blocker whose evidence reproduced goes to the board's blind review: another agent gets the
-    // original job without this run's diagnosis (blocker_review.rs on the board).
-    let mut blocker_id: Option<String> = None;
-    if let (Some((text, kind, _)), learn::CheckOutcome::Passed, true) = (answer.as_ref(), &check, req.post) {
-        // A blind reviewer's blocker is its opinion on someone else's blocker (the waker records it);
-        // declaring it again would leave a duplicate open blocker for every review.
-        if kind == "blocker" && !req.agent.ends_with("-blind") {
-            let ev: Vec<String> = trace.iter().rev().filter_map(|t| t.get("check")).take(1)
-                .map(|c| format!("$ {}\n{}", c["cmd"].as_str().unwrap_or(""), c["observation"].as_str().unwrap_or("").chars().take(1500).collect::<String>()))
-                .collect();
-            let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
-            let body = json!({
-                "sender": req.agent, "original_task": req.goal, "diagnosis": text, "class": "agent-declared",
-                "task_id": task_id, "attempts": [], "artifacts": ev,
-                "continued_with": if continued_with.is_empty() { vec![] } else { vec![continued_with.clone()] },
-                "channel": req.room,
-            });
-            let url = format!("{}/board/blocker", cfg.buzz.trim_end_matches('/'));
-            if let Ok(resp) = client.post(&url).json(&body).send().await {
-                if let Ok(v) = resp.json::<Value>().await {
-                    blocker_id = v.pointer("/blocker/id").and_then(Value::as_str).map(str::to_string);
-                }
-            }
-        }
-    }
     let status = if answer.is_some() { "answered" } else if llm_error.is_some() { "llm_error" } else { "no_final" };
     let task_to: Option<String> = trace.iter().rev().find_map(|t| {
         (t["tool"] == "task" && t["ok"] == true).then(|| t["args"]["to"].as_str().map(str::to_string)).flatten()
@@ -648,7 +742,10 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                 let msgs = learn::reflection_prompt(&req.room, &req.goal, &tools, status, reward, &reasons, &ans, &check_txt);
                 let msgs: Vec<Value> = msgs.as_array().cloned().unwrap_or_default();
                 match llm::chat_keyed(client, &ep.url, ep.key().ok().flatten().as_deref(), &tmodel, &msgs, 600, 0.2).await {
-                    Ok(r) => extract_json(&r).as_ref().and_then(learn::clean_lesson),
+                    // A read-only run's lesson may not teach commands the read-only allowlist refuses.
+                    Ok(r) => extract_json(&r).as_ref().and_then(learn::clean_lesson).filter(|(t, _)| {
+                        tier == Tier::Action || learn::commands_in(t).iter().all(|c| crate::policy::check_command(c).is_ok())
+                    }),
                     Err(_) => None,
                 }
             }
@@ -666,19 +763,37 @@ pub async fn run(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let record = json!({
         "run_id": run_id, "agent": req.agent, "room": req.room, "goal": req.goal, "trigger_id": req.trigger_id,
         "model": served, "requested_model": model, "upstream": req.upstream.as_deref().unwrap_or("lemonade"), "tier": tier_name,
-        "status": status, "grade": grade_v, "blocker_id": blocker_id, "lessons_shown": shown.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
+        "status": status, "grade": grade_v, "blocker_id": Value::Null, "lessons_shown": shown.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
-        "posted_id": posted_id, "steps": trace,
+        "post_wanted": answer.as_ref().is_some_and(|a| a.2),
+        "check_outcome": check.label(), "continued_with": continued_with,
+        "posted_id": Value::Null, "steps": trace,
     });
-    if std::fs::create_dir_all(&cfg.runs_dir).is_ok() {
-        let _ = std::fs::write(format!("{}/run-{run_id}.json", cfg.runs_dir), serde_json::to_string_pretty(&record).unwrap_or_default());
+    let mut record = record;
+    if req.post {
+        let (posted, blocker) = publish(cfg, client, &req, &record, None).await?;
+        record["posted_id"] = json!(posted);
+        record["blocker_id"] = json!(blocker);
     }
+    save_record(cfg, &record);
     Ok(record)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn best_of_group() {
+        let r = |id: &str, reward: Option<f64>, status: &str, steps: usize| json!({"run_id": id, "status": status,
+            "grade": reward.map(|x| json!({"reward": x})).unwrap_or(Value::Null), "steps": vec![json!({}); steps]});
+        // highest reward wins; an ungraded endpoint failure never beats a graded run
+        assert_eq!(pick_best(&[r("a", Some(-0.2), "answered", 3), r("b", Some(1.0), "answered", 5), r("c", None, "llm_error", 1)]), Some(1));
+        assert_eq!(pick_best(&[r("a", None, "llm_error", 1), r("b", Some(-2.0), "answered", 5)]), Some(1));
+        // tie on reward: fewer steps
+        assert_eq!(pick_best(&[r("a", Some(1.0), "answered", 6), r("b", Some(1.0), "answered", 2)]), Some(1));
+        assert_eq!(pick_best(&[]), None);
+    }
 
     #[test]
     fn json_extraction() {

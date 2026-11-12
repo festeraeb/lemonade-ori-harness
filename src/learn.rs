@@ -137,6 +137,31 @@ pub fn claims(answer: &str, expect: &str) -> bool {
     want.iter().all(|n| have.contains(n))
 }
 
+impl CheckOutcome {
+    /// The variant's name, as kept in run records.
+    pub fn label(&self) -> &'static str {
+        match self {
+            CheckOutcome::None => "None",
+            CheckOutcome::Invalid(_) => "Invalid",
+            CheckOutcome::Passed => "Passed",
+            CheckOutcome::Failed => "Failed",
+            CheckOutcome::CouldNotRun(_) => "CouldNotRun",
+        }
+    }
+}
+
+/// Harness tools an agent calls by name; a lesson naming them is not a shell command.
+const TOOL_NAMES: &[&str] = &["read_file", "write_file", "board_messages", "board_tasks", "task", "post", "create_task", "react", "ask_helper", "shell", "final", "check"];
+
+/// Shell commands a lesson tells agents to run: its `backtick` spans that are not tool names.
+pub fn commands_in(text: &str) -> Vec<String> {
+    text.split('`').skip(1).step_by(2)
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .filter(|c| !TOOL_NAMES.contains(&c.split_whitespace().next().unwrap_or("")))
+        .collect()
+}
+
 pub fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
@@ -280,6 +305,15 @@ impl Store {
         let tmp = self.dir.join("lessons.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(l).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, self.lessons_path()).map_err(|e| e.to_string())
+    }
+
+    /// Append one winner/loser record from a group of attempts (training data).
+    pub fn record_pair(&self, pair: &Value) -> Result<(), String> {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("pairs.jsonl")).map_err(|e| e.to_string())?;
+        writeln!(f, "{pair}").map_err(|e| e.to_string())
     }
 
     pub fn grades(&self) -> Vec<Grade> {
@@ -529,6 +563,12 @@ mod tests {
         let p = pick(active, 0.2);
         assert_eq!(p[0].id, "b");
         assert_eq!(p.last().unwrap().id, "c");
+    }
+
+    #[test]
+    fn lesson_commands() {
+        assert_eq!(commands_in("Run `df -h /` then `read_file /etc/x` and `test -r f && echo ok`"), vec!["df -h /", "test -r f && echo ok"]);
+        assert!(commands_in("no commands here").is_empty());
     }
 
     #[test]
