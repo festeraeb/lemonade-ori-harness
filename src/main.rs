@@ -90,6 +90,10 @@ struct Args {
         help = "Teacher model that writes each run's lesson, as <upstream>:<model> (e.g. nim:minimaxai/minimax-m3.1-flash); empty = the run's own model")]
     reflect_model: String,
 
+    #[arg(long, default_value = "/codebase/repos/cesaropsserver/var/warp-seats.json", env = "ORI_SEATS_FILE",
+        help = "Seat list for upstream \"seat:<name>\" (seat-scout's warp-seats.json)")]
+    seats_file: String,
+
     #[arg(long, default_value_t = 2, env = "ORI_MAX_RUNS", help = "Agent runs at once; more wait")]
     max_runs: usize,
 
@@ -162,6 +166,7 @@ impl AppState {
             skills_dir: site::expand(&self.args.skills_dir),
             runs_dir: site::expand(&self.args.runs_dir),
             learn_dir: self.learn_dir(),
+            seats_file: site::expand(&self.args.seats_file),
             reflect: self.args.reflect_model.split_once(':').map(|(u, m)| (u.trim().to_string(), m.trim().to_string())).filter(|(u, m)| !u.is_empty() && !m.is_empty()),
             default_model: self.args.agent_model.clone(),
             action_models: self.args.action_models.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),

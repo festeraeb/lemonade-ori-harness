@@ -88,6 +88,8 @@ pub struct Config {
     pub runs_dir: String,
     /// Lessons and grades (the learning loop); see learn.rs.
     pub learn_dir: String,
+    /// Seat list (warp-seats.json) for upstream "seat:<name>".
+    pub seats_file: String,
     /// The teacher: (upstream key, model) that writes each run's lesson. None = the run's own model.
     pub reflect: Option<(String, String)>,
     pub default_model: String,
@@ -325,10 +327,21 @@ pub fn resolve_upstream(key: &str, cfg: &Config, step: usize) -> Result<Endpoint
         "nim" => Ok(Endpoint::open(&cfg.nim_urls[step % cfg.nim_urls.len()])),
         "cline" => Ok(Endpoint { url: cfg.cline_url.clone(), key_env: "CLINE_API_KEY".into() }),
         "openrouter" => Ok(Endpoint { url: cfg.openrouter_url.clone(), key_env: "OPENROUTER_API_KEY".into() }),
+        other if other.starts_with("seat:") => seat_endpoint(&cfg.seats_file, &other[5..]),
         other => Err(format!(
             "upstream {other:?}: use \"lemonade\", \"gateway\", \"nim\", \"cline\", \"openrouter\" or \"auto\""
         )),
     }
+}
+
+/// A fleet seat's own endpoint, from the seat list seat-scout keeps (warp-seats.json). Direct, so
+/// the answer comes from that seat's model and no gateway hands the request to another one.
+pub fn seat_endpoint(seats_file: &str, name: &str) -> Result<Endpoint, String> {
+    let text = std::fs::read_to_string(seats_file).map_err(|e| format!("seat list {seats_file}: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("seat list {seats_file}: {e}"))?;
+    let ep = v.get(name).and_then(|s| s.get("endpoint")).and_then(Value::as_str).ok_or_else(|| format!("no seat named {name:?} in {seats_file}"))?;
+    let base = ep.trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/v1").to_string();
+    Ok(Endpoint::open(&base))
 }
 
 /// Ask model-chooser for the best free model for `kinds`: (endpoint, model id).
@@ -784,6 +797,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seat_route() {
+        let p = std::env::temp_dir().join(format!("seats-{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"granite-8b-c1": {"endpoint": "http://192.168.4.179:8120/v1/chat/completions"}}"#).unwrap();
+        assert_eq!(seat_endpoint(p.to_str().unwrap(), "granite-8b-c1").unwrap().url, "http://192.168.4.179:8120");
+        assert!(seat_endpoint(p.to_str().unwrap(), "nope").is_err());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn best_of_group() {
         let r = |id: &str, reward: Option<f64>, status: &str, steps: usize| json!({"run_id": id, "status": status,
             "grade": reward.map(|x| json!({"reward": x})).unwrap_or(Value::Null), "steps": vec![json!({}); steps]});
@@ -826,6 +848,7 @@ mod upstream_tests {
             runs_dir: String::new(),
             learn_dir: String::new(),
             reflect: None,
+            seats_file: String::new(),
             default_model: "m".into(),
             action_models: vec![],
             max_agents: 3,
