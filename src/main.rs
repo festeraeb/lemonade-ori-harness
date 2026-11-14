@@ -1,6 +1,7 @@
 mod agent;
 mod auth;
 mod bench;
+mod contract;
 mod hardware;
 mod learn;
 mod llm;

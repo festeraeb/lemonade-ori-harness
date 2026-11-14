@@ -468,6 +468,7 @@ struct LiveRun<'a> {
     room: String,
     goal: String,
     model: String,
+    contract: Value,
 }
 
 impl LiveRun<'_> {
@@ -478,7 +479,7 @@ impl LiveRun<'_> {
         let Some(p) = self.path() else { return };
         let _ = std::fs::create_dir_all(format!("{}/live", self.cfg.runs_dir));
         let v = json!({"run_id": self.run_id, "agent": self.agent, "room": self.room, "goal": self.goal, "model": self.model,
-                       "status": status, "updated_ms": now_ms() as u64, "steps": trace, "thoughts": thoughts});
+                       "status": status, "updated_ms": now_ms() as u64, "steps": trace, "thoughts": thoughts, "contract": self.contract});
         let tmp = format!("{p}.tmp");
         if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(tmp, p);
@@ -599,6 +600,13 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let room_mean = learn::Store::room_mean(&store.grades(), &req.room);
     let learned = learn::prompt_block(&shown, &store.recent(&req.room, 5), room_mean);
     let prompt = if tier == Tier::Action { action_prompt(&req, &skills, cfg.nim_urls.first().map(String::as_str).unwrap_or("")) } else { system_prompt(&req, &skills) };
+    // Cognitive contract (fleet state file): skipped on abliterated models, A/B-split, recorded.
+    let coin = (uuid::Uuid::new_v4().as_u128() % 1_000_000) as f64 / 1_000_000.0;
+    let (contract_text, contract_info) = crate::contract::decide(&crate::contract::load(), "ori", &model, coin);
+    let prompt = match &contract_text {
+        Some(t) => format!("{prompt}\n\n{t}"),
+        None => prompt,
+    };
     let mut messages = vec![
         json!({"role": "system", "content": prompt}),
         json!({"role": "user", "content": format!(
@@ -613,7 +621,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     // What the model thought at each step (reasoning text + raw reply), kept apart from `trace` so
     // scoring (which counts steps) is unchanged. Shown live on the dash via runs_dir/live/.
     let mut thoughts: Vec<Value> = Vec::new();
-    let live = LiveRun { cfg, run_id: run_id.clone(), agent: req.agent.clone(), room: req.room.clone(), goal: req.goal.clone(), model: model.clone() };
+    let live = LiveRun { cfg, run_id: run_id.clone(), agent: req.agent.clone(), room: req.room.clone(), goal: req.goal.clone(), model: model.clone(), contract: contract_info.clone() };
     live.write(&trace, &thoughts, "running");
     // Record a label/served mismatch where someone reading the run will see it.
     if let Some(note) = served_note {
@@ -830,7 +838,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
         "post_wanted": answer.as_ref().is_some_and(|a| a.2),
         "check_outcome": check.label(), "continued_with": continued_with,
-        "posted_id": Value::Null, "steps": trace, "thoughts": thoughts,
+        "posted_id": Value::Null, "steps": trace, "thoughts": thoughts, "contract": contract_info,
     });
     let mut record = record;
     if req.post {
