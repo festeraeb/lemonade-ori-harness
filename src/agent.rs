@@ -452,6 +452,48 @@ pub fn pick_best(records: &[Value]) -> Option<usize> {
     (0..records.len()).max_by(|&a, &b| key(&records[a]).partial_cmp(&key(&records[b])).unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// Longest reasoning/reply text kept per step.
+const THOUGHT_CHARS: usize = 4000;
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() > n { format!("{}…(truncated)", s.chars().take(n).collect::<String>()) } else { s.to_string() }
+}
+
+/// A run in progress, written to `<runs_dir>/live/run-<id>.json` after every step so the dash can
+/// show what the agent is doing and thinking while it works; removed when the run ends.
+struct LiveRun<'a> {
+    cfg: &'a Config,
+    run_id: String,
+    agent: String,
+    room: String,
+    goal: String,
+    model: String,
+}
+
+impl LiveRun<'_> {
+    fn path(&self) -> Option<String> {
+        (!self.cfg.runs_dir.is_empty()).then(|| format!("{}/live/run-{}.json", self.cfg.runs_dir, self.run_id))
+    }
+    fn write(&self, trace: &[Value], thoughts: &[Value], status: &str) {
+        let Some(p) = self.path() else { return };
+        let _ = std::fs::create_dir_all(format!("{}/live", self.cfg.runs_dir));
+        let v = json!({"run_id": self.run_id, "agent": self.agent, "room": self.room, "goal": self.goal, "model": self.model,
+                       "status": status, "updated_ms": now_ms() as u64, "steps": trace, "thoughts": thoughts});
+        let tmp = format!("{p}.tmp");
+        if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(tmp, p);
+        }
+    }
+}
+
+impl Drop for LiveRun<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn save_record(cfg: &Config, record: &Value) {
     if std::fs::create_dir_all(&cfg.runs_dir).is_ok() {
         let id = record["run_id"].as_str().unwrap_or("unknown");
@@ -568,6 +610,11 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     ];
     let env = cfg.harness_env();
     let mut trace: Vec<Value> = Vec::new();
+    // What the model thought at each step (reasoning text + raw reply), kept apart from `trace` so
+    // scoring (which counts steps) is unchanged. Shown live on the dash via runs_dir/live/.
+    let mut thoughts: Vec<Value> = Vec::new();
+    let live = LiveRun { cfg, run_id: run_id.clone(), agent: req.agent.clone(), room: req.room.clone(), goal: req.goal.clone(), model: model.clone() };
+    live.write(&trace, &thoughts, "running");
     // Record a label/served mismatch where someone reading the run will see it.
     if let Some(note) = served_note {
         trace.push(json!({"note": note}));
@@ -599,11 +646,11 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             None => resolve_upstream(&upstream_key, cfg, step as usize)?,
         };
         let key = ep.key()?;
-        let reply = match llm::chat_keyed(client, &ep.url, key.as_deref(), &model, &messages, max_tokens, 0.2).await {
+        let (reply, reasoning) = match llm::chat_keyed_full(client, &ep.url, key.as_deref(), &model, &messages, max_tokens, 0.2).await {
             Ok(r) => r,
             Err(first) => {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                match llm::chat_keyed(client, &ep.url, key.as_deref(), &model, &messages, max_tokens, 0.2).await {
+                match llm::chat_keyed_full(client, &ep.url, key.as_deref(), &model, &messages, max_tokens, 0.2).await {
                     Ok(r) => r,
                     Err(e) => {
                         trace.push(json!({"step": step, "llm_error": e, "first_error": first}));
@@ -614,6 +661,8 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             }
         };
         messages.push(json!({"role": "assistant", "content": reply.clone()}));
+        thoughts.push(json!({"step": step, "at_ms": now_ms() as u64, "thought": clip(&reasoning, THOUGHT_CHARS), "reply": clip(&reply, THOUGHT_CHARS)}));
+        live.write(&trace, &thoughts, "running");
         let Some(action) = extract_json(&reply) else {
             bad_replies += 1;
             trace.push(json!({"step": step, "unparsed": reply}));
@@ -716,6 +765,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         let obs = obs_text(&result);
         trace.push(json!({"step": step, "tool": tool, "args": args, "ok": result.is_ok(), "observation": obs}));
         messages.push(json!({"role": "user", "content": format!("Observation from {tool}:\n{obs}")}));
+        live.write(&trace, &thoughts, "running");
     }
 
     if chosen.is_some() {
@@ -780,7 +830,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
         "post_wanted": answer.as_ref().is_some_and(|a| a.2),
         "check_outcome": check.label(), "continued_with": continued_with,
-        "posted_id": Value::Null, "steps": trace,
+        "posted_id": Value::Null, "steps": trace, "thoughts": thoughts,
     });
     let mut record = record;
     if req.post {

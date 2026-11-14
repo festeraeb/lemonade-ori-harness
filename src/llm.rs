@@ -57,6 +57,20 @@ pub async fn chat_keyed(
     max_tokens: u32,
     temperature: f32,
 ) -> Result<String, String> {
+    chat_keyed_full(client, base, key, model, messages, max_tokens, temperature).await.map(|(r, _)| r)
+}
+
+/// Like `chat_keyed`, but also returns the model's reasoning text (`reasoning_content`, empty when
+/// the model gives none), so runs can show their chain of thought on the dash (operator 2026-11-14).
+pub async fn chat_keyed_full(
+    client: &reqwest::Client,
+    base: &str,
+    key: Option<&str>,
+    model: &str,
+    messages: &[Value],
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<(String, String), String> {
     let url = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
     let body = json!({
         "model": model,
@@ -80,9 +94,11 @@ pub async fn chat_keyed(
     if !status.is_success() {
         return Err(format!("{url}: HTTP {status}: {}", text.chars().take(300).collect::<String>()));
     }
+    let mut reasoning = String::new();
     let raw = match serde_json::from_str::<Value>(&text) {
         Ok(v) => {
             let msg = v.pointer("/choices/0/message").ok_or_else(|| format!("{url}: no choices[0].message in reply"))?;
+            reasoning = msg.get("reasoning_content").or_else(|| msg.get("reasoning")).and_then(|c| c.as_str()).unwrap_or("").to_string();
             let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
             // Reasoning models sometimes put the answer in reasoning_content and leave content empty; use it
             // only when it holds a JSON object (an action), not plain thinking.
@@ -99,7 +115,7 @@ pub async fn chat_keyed(
     if reply.is_empty() {
         return Err(format!("{url}: empty reply from {model}"));
     }
-    Ok(reply)
+    Ok((reply, reasoning))
 }
 
 #[cfg(test)]
