@@ -37,6 +37,10 @@ pub fn glob(pat: &str, s: &str) -> bool {
 }
 
 /// Decide for one run. Returns (text to append to the system prompt, record of the decision).
+/// Model-dependent (operator 2026-11-14: "if it works for the model we use it, if it doesn't we
+/// don't"): a matching profile (exact name first, else the longest glob) decides first:
+/// `contract: false` = never for this model; `contract: true` = apply even if the name matches a
+/// skip pattern (evidence beats the blanket abliterated rule). No profile: skip_models, defaults.
 pub fn decide(cfg_json: &Value, consumer: &str, model: &str, coin: f64) -> (Option<String>, Value) {
     let no = |reason: &str| (None, json!({"applied": false, "reason": reason}));
     if cfg_json.is_null() {
@@ -45,36 +49,42 @@ pub fn decide(cfg_json: &Value, consumer: &str, model: &str, coin: f64) -> (Opti
     if cfg_json["enabled"] != true {
         return no("disabled");
     }
-    if let Some(p) = cfg_json["skip_models"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).find(|p| glob(p, model)) {
-        return no(&format!("model matches skip pattern {p} (abliterated models run without the contract)"));
-    }
-    let c = &cfg_json["consumers"][consumer];
-    let variant = c["variant"].as_str().unwrap_or("autonomous").to_string();
-    let frac = c["ab_fraction"].as_f64().unwrap_or(1.0);
-    if coin >= frac {
-        return (None, json!({"applied": false, "reason": format!("A/B control arm (ab_fraction {frac})"), "variant": variant}));
-    }
-    let Some(base) = cfg_json["variants"][&variant].as_str() else { return no("variant text missing") };
-    // per-model profile: exact name first, else the longest matching glob
     let profiles = cfg_json["profiles"].as_array().cloned().unwrap_or_default();
     let mut chosen: Option<(&Value, usize)> = None;
     for p in &profiles {
         for m in p["match"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-            let exact = m.eq_ignore_ascii_case(model);
-            let score = if exact { usize::MAX } else if glob(m, model) { m.len() } else { continue };
+            let score = if m.eq_ignore_ascii_case(model) { usize::MAX } else if glob(m, model) { m.len() } else { continue };
             if chosen.map_or(true, |(_, s)| score > s) {
                 chosen = Some((p, score));
             }
         }
     }
+    let profile_id = chosen.and_then(|(p, _)| p["id"].as_str().map(String::from));
+    if let Some((p, _)) = chosen {
+        if p["contract"] == false {
+            return (None, json!({"applied": false, "reason": "profile: this model does better without the contract", "profile": profile_id}));
+        }
+    }
+    let forced_on = chosen.is_some_and(|(p, _)| p["contract"] == true);
+    if !forced_on {
+        if let Some(pat) = cfg_json["skip_models"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).find(|p| glob(p, model)) {
+            return no(&format!("model matches skip pattern {pat} (abliterated models run without the contract unless a profile says otherwise)"));
+        }
+    }
+    let c = &cfg_json["consumers"][consumer];
+    let variant = chosen.and_then(|(p, _)| p["variant"].as_str()).unwrap_or(c["variant"].as_str().unwrap_or("autonomous")).to_string();
+    let frac = chosen.and_then(|(p, _)| p["ab_fraction"].as_f64()).unwrap_or(c["ab_fraction"].as_f64().unwrap_or(1.0));
+    if coin >= frac {
+        return (None, json!({"applied": false, "reason": format!("A/B control arm (ab_fraction {frac})"), "variant": variant, "profile": profile_id}));
+    }
+    let Some(base) = cfg_json["variants"][&variant].as_str() else { return no("variant text missing") };
     let steer_ids: Vec<String> = match chosen {
-        Some((p, _)) => p["steers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
-        None => cfg_json["default_steers"][&variant].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Some((p, _)) if p["steers"].is_array() => p["steers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => cfg_json["default_steers"][&variant].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
     };
     let notes: Vec<&str> = steer_ids.iter().filter_map(|id| cfg_json["steers"][id].as_str()).collect();
     let text = if notes.is_empty() { base.to_string() } else { format!("{base}\nModel notes: {}", notes.join(" ")) };
-    let profile = chosen.and_then(|(p, _)| p["id"].as_str().map(String::from));
-    (Some(text), json!({"applied": true, "variant": variant, "steers": steer_ids, "profile": profile}))
+    (Some(text), json!({"applied": true, "variant": variant, "steers": steer_ids, "profile": profile_id}))
 }
 
 pub fn load() -> Value {
@@ -115,6 +125,20 @@ mod tests {
         assert_eq!(r["profile"], "hermes");
         let (t, _) = decide(&cfg(), "ori", "strand-rust-coder-14b", 0.1);
         assert_eq!(t.unwrap(), "BASE\nModel notes: Steer A. Steer B.");
+    }
+
+    #[test]
+    fn profile_can_turn_it_off_or_force_it_on() {
+        let mut c = cfg();
+        c["profiles"] = json!([
+            {"id": "qwen4b", "match": ["qwen3-4b*"], "contract": false},
+            {"id": "phi4-abl", "match": ["phi-4-abliterated"], "contract": true, "steers": ["a"], "ab_fraction": 1.0}
+        ]);
+        let (t, r) = decide(&c, "ori", "qwen3-4b-2507", 0.1);
+        assert!(t.is_none() && r["profile"] == "qwen4b");
+        let (t, r) = decide(&c, "ori", "phi-4-abliterated", 0.9);
+        assert_eq!(t.as_deref(), Some("BASE\nModel notes: Steer A."));
+        assert_eq!(r["profile"], "phi4-abl");
     }
 
     #[test]
