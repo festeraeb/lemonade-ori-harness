@@ -11,6 +11,7 @@ mod policy;
 mod site;
 mod subagent;
 mod ui;
+mod updater;
 
 use axum::{
     extract::State,
@@ -129,6 +130,18 @@ struct Args {
 
     #[arg(long, help = "Run in MCP STDIO server mode for IDE integration")]
     mcp_stdio: bool,
+
+    #[arg(long, help = "Updater run: --model updates --update-host (see src/updater.rs); exits with 0 ok, 3/4 aborted, 5 problems")]
+    updater: bool,
+
+    #[arg(long, default_value = "local", help = "ssh alias of the server to update, or \"local\" for this host")]
+    update_host: String,
+
+    #[arg(long, default_value = "", help = "OpenAI-compatible base URL of the model doing the update (no /v1)")]
+    update_model_url: String,
+
+    #[arg(long, default_value = "/tmp/ori-updater", help = "Per-server logs and summary JSON")]
+    update_log_dir: String,
 }
 
 
@@ -194,6 +207,21 @@ fn max_agents(n: usize) -> usize {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+
+    if args.updater {
+        let (Some(model), false) = (args.model.clone(), args.update_model_url.is_empty()) else {
+            eprintln!("--updater needs --model and --update-model-url");
+            std::process::exit(2);
+        };
+        let code = match updater::run(updater::Params { host: args.update_host.clone(), model_url: args.update_model_url.clone(), model, log_dir: args.update_log_dir.clone() }).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("updater: {e}");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
 
     // 1. If --bench flag is given, run benchmark immediately and exit
     if args.bench {
