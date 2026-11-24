@@ -27,7 +27,7 @@ pub const APT_HOLD: &[&str] =
 /// pacman --ignore globs: the spec list plus the Vulkan/LLVM stack (mesa and its llvm-libs must move together)
 /// and the lemond/llama-server packages (their binaries are the running model seats).
 pub const PACMAN_IGNORE: &[&str] = &[
-    "linux*", "nvidia*", "*nvidia*", "cuda*", "rocm*", "hip*", "amdgpu*", "mesa*", "*mesa*", "*vulkan*", "*llvm*", "lemonade*", "llama*",
+    "linux*", "nvidia*", "*nvidia*", "cuda*", "rocm*", "*rocm*", "roc*", "hip*", "hsa*", "comgr", "miopen*", "rccl*", "amdgpu*", "mesa*", "*mesa*", "*vulkan*", "*llvm*", "lemonade*", "llama*", "clang*", "lld*", "compiler-rt*", "lib32-llvm*", "openmp", "polly",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,7 +322,7 @@ fn pacman_script() -> String {
 set -f
 [ -e /var/lib/pacman/db.lck ] && {{ echo "pacman db.lck present"; exit 20; }}
 n0=$(wc -l < /var/log/pacman.log)
-sudo pacman -Syu --noconfirm --ignore "{ign}" || exit 12
+sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu --noconfirm --ignore "{ign}" || exit 12
 echo "UPGRADED_COUNT:$(tail -n +$((n0+1)) /var/log/pacman.log | grep -c '\] upgraded ')"
 tail -n +$((n0+1)) /var/log/pacman.log | grep '\] upgraded ' | sed 's/.*upgraded //' | awk '{{print $1}}' | tr '\n' ' ' | sed 's/^/UPGRADED_NAMES:/'; echo
 echo "PENDING_LIST_BEGIN"
@@ -655,6 +655,6 @@ mod tests {
     #[test]
     fn scripts_hold_drivers() {
         assert!(apt_script().contains("nvidia-*") && apt_script().contains("NEEDRESTART_MODE=l") && !apt_script().contains("reboot "));
-        assert!(pacman_script().contains("--ignore \"linux*,nvidia*") && !pacman_script().contains(" -Sy "));
+        assert!(pacman_script().contains("--ignore \"linux*,nvidia*") && !pacman_script().contains(" -Sy ") && pacman_script().contains("OMARCHY_ALLOW_DIRECT_PACMAN=1"));
     }
 }
