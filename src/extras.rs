@@ -126,6 +126,52 @@ pub fn memory_search(dir: &str, query: &str, max: usize) -> Result<String, Strin
     Ok(format!("{}\n(read a whole note: read_file {dir}/<file>)", out.join("\n")))
 }
 
+/// Base URL of the fleet knowledge base (nautivecs memory); empty ORI_MEMORY_URL turns it off.
+pub fn memory_url() -> String {
+    std::env::var("ORI_MEMORY_URL").unwrap_or_else(|_| "http://127.0.0.1:5003".into()).trim_end_matches('/').to_string()
+}
+
+/// Search the knowledge base by meaning. Err when the service is off or unreachable, so the
+/// caller can fall back to the word search over the note files.
+pub async fn kb_search(client: &reqwest::Client, query: &str, top_k: usize) -> Result<String, String> {
+    let base = memory_url();
+    if base.is_empty() {
+        return Err("knowledge base off".into());
+    }
+    let v: Value = client.post(format!("{base}/memory/search")).timeout(Duration::from_secs(20))
+        .json(&json!({"query": query, "top_k": top_k})).send().await.map_err(|e| e.to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    let rs = v["results"].as_array().cloned().unwrap_or_default();
+    if rs.is_empty() {
+        return Err(v["error"].as_str().unwrap_or("no results").to_string());
+    }
+    let lines: Vec<String> = rs.iter().map(|r| {
+        let who = r["agent"].as_str().filter(|a| !a.is_empty()).map(|a| format!(" by {a}")).unwrap_or_default();
+        format!("[{} {} {}{who}, {}] {}", r["score"], r["kind"].as_str().unwrap_or("?"), r["status"].as_str().unwrap_or("?"),
+            r["source"].as_str().unwrap_or("?"), r["content"].as_str().unwrap_or("").chars().take(500).collect::<String>())
+    }).collect();
+    Ok(format!("{}\n(trust: verified > evidenced > unverified; \"note\" = a curated fleet note. Read a whole note: read_file <notes dir>/<file>)", lines.join("\n---\n")))
+}
+
+/// Write one knowledge-base entry. The service applies the write rule; its answer (or refusal
+/// reason) is returned as text for the agent.
+pub async fn kb_write(client: &reqwest::Client, entry: &Value) -> Result<String, String> {
+    let base = memory_url();
+    if base.is_empty() {
+        return Err("knowledge base off".into());
+    }
+    let v: Value = client.post(format!("{base}/memory/write")).timeout(Duration::from_secs(30))
+        .json(entry).send().await.map_err(|e| format!("knowledge base unreachable: {e}"))?
+        .json().await.map_err(|e| e.to_string())?;
+    if v["status"] == "ok" {
+        let notes = v["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        Ok(format!("saved ({}, trust {}, seen {}){}", v["action"].as_str().unwrap_or("?"), v["trust"].as_str().unwrap_or("?"), v["seen"],
+            if notes.is_empty() { String::new() } else { format!(". {notes}") }))
+    } else {
+        Err(v["error"].as_str().unwrap_or("refused").to_string())
+    }
+}
+
 fn job_paths(jobs_dir: &str, id: &str) -> (String, String) {
     (format!("{jobs_dir}/{id}.json"), format!("{jobs_dir}/{id}.log"))
 }

@@ -197,6 +197,7 @@ Rules:
 - Look before you change: read the file or the service state first. Back up a file before editing it (cp f f.bak-YYYYMMDD).
 - Before touching fleet services, models, storage or seats: memory_search the topic. The fleet's rules live there (for example: models move only by editing fleet-manifest.json, never a new systemd unit).
 - A job with more than two steps: write a plan first and keep it current.
+- Knowledge base rule: when you learn something the next agent needs (a cause, a fix, a dead end), memory_write it with evidence before your final answer. A finished or blocked task whose check passes is saved for you.
 - A command that may run longer than ~10 minutes: job_start it, then job_status; a plain shell call is cut at its timeout.
 - Long output is shown head and tail; the middle is saved to a file named in the output; read_file it with offset/limit.
 - Verify every change with a command and report that command and its key output line. Never claim something you did not check.
@@ -210,7 +211,8 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"edit_file\", \"args\": {{\"path\": \"/abs/path\", \"old\": \"exact text now in the file\", \"new\": \"replacement\"}}}}   (old must match exactly once; \"replace_all\": true for every match)
   {{\"tool\": \"write_file\", \"args\": {{\"path\": \"/abs/path\", \"content\": \"…\"}}}}   (new files; prefer edit_file for changes)
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}   (your checklist; you are reminded of it)
-  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"t440 gpu\"}}}}   (fleet notes: rules, layouts, past fixes; empty query = index)
+  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"why does forge fail after a reboot\"}}}}   (the fleet knowledge base: rules, layouts, past fixes; ask in plain words)
+  {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fix|failure|fact|lesson\", \"title\": \"…\", \"text\": \"what broke, the cause, the fix or blocker\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"the line that proves it\"}}}}}}   (what the next agent must know; no secrets; without evidence it is stored as unverified)
   {{\"tool\": \"job_start\", \"args\": {{\"cmd\": \"…\", \"max_secs\": 7200}}}}   (commands longer than ~10 min: builds, copies, downloads)
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}
   {{\"tool\": \"task\", \"args\": {{\"task_id\": \"task-…\", \"to\": \"claimed|in_progress|ready_for_review|blocked\", \"note\": \"…\"}}}}
@@ -261,7 +263,8 @@ Rules:
 Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"shell\", \"args\": {{\"cmd\": \"df -h /\"}}}}
   {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\", \"offset\": 1, \"limit\": 120}}}}   (offset/limit in lines, optional)
-  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"words\"}}}}   (fleet notes: rules, layouts, past fixes; empty query = index)
+  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"plain-words question\"}}}}   (the fleet knowledge base: rules, layouts, past fixes)
+  {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fact|failure|lesson\", \"title\": \"…\", \"text\": \"…\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"…\"}}}}}}   (something measured that the next agent needs; no secrets)
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}   (a background job an action agent started)
   {{\"tool\": \"board_messages\", \"args\": {{\"channel\": \"ops\", \"limit\": 20}}}}
@@ -677,6 +680,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     // The agent's own checklist, shown back to it on long runs and at wrap-up.
     let mut plan = crate::extras::Plan::default();
     // A model that fails twice is replaced by another live one (at most twice per run).
+    let mut wrote_memory = false;
     let mut switches = 0usize;
     let mut tried: Vec<String> = vec![model.clone()];
 
@@ -833,7 +837,22 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             "memory_search" => {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let dir = std::env::var("ORI_MEMORY_DIR").unwrap_or_else(|_| crate::site::expand("~/.claude/projects/-Code-projects/memory"));
-                crate::extras::memory_search(&dir, q, 25).map(crate::extras::text)
+                // Knowledge base first (search by meaning); the word search over the files is the fallback.
+                match crate::extras::kb_search(client, q, 6).await {
+                    Ok(t) if !q.trim().is_empty() => Ok(crate::extras::text(t)),
+                    _ => crate::extras::memory_search(&dir, q, 25).map(crate::extras::text),
+                }
+            }
+            "memory_write" => {
+                let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
+                let mut e = args.clone();
+                e["agent"] = json!(req.agent);
+                e["model"] = json!(model);
+                e["lane"] = json!(format!("ori/{}", req.room));
+                e["task_id"] = json!(task_id.unwrap_or_default());
+                e.as_object_mut().map(|o| o.remove("verified_by")); // only the harness may claim a re-run
+                wrote_memory = true;
+                crate::extras::kb_write(client, &e).await.map(crate::extras::text)
             }
             "job_start" if tier == Tier::Action => {
                 let cmd = args.get("cmd").and_then(Value::as_str).unwrap_or("").to_string();
@@ -868,6 +887,23 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     if chosen.is_some() {
         let kind = req.kinds.first().map(String::as_str).unwrap_or("chat");
         report_outcome(client, cfg, &model, kind, answer.is_some()).await;
+    }
+
+    // The write rule's last line: a run that proved something leaves it in the knowledge base.
+    // Only when the harness itself re-ran the check and it passed, so the entry is "verified".
+    if let (Some((text, kind, _)), learn::CheckOutcome::Passed, false) = (&answer, &check, wrote_memory) {
+        let held_task = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
+        let ck = trace.iter().rev().find_map(|t| t.get("check").cloned()).unwrap_or(Value::Null);
+        if (held_task.is_some() || kind == "blocker") && text.chars().count() >= 20 {
+            let entry = json!({
+                "text": clip(text, 3500), "title": clip(&req.goal, 100),
+                "kind": if kind == "blocker" { "failure" } else if tier == Tier::Action { "fix" } else { "fact" },
+                "agent": req.agent, "model": model, "lane": format!("ori/{}", req.room), "task_id": held_task.unwrap_or_default(),
+                "evidence": {"cmd": ck["cmd"], "output": ck["expect"]}, "verified_by": "ori-check",
+            });
+            let r = crate::extras::kb_write(client, &entry).await;
+            trace.push(json!({"note": format!("knowledge base: {}", r.unwrap_or_else(|e| format!("not saved ({e})")))}));
+        }
     }
 
     let status = if answer.is_some() { "answered" } else if llm_error.is_some() { "llm_error" } else { "no_final" };
