@@ -290,7 +290,8 @@ pub fn sweep_jobs(jobs_dir: &str) -> usize {
 /// A live warp seat: (seat name, OpenAI base URL, model id, context window).
 pub type Seat = (String, String, String, u64);
 
-/// Seats from the warp seat list whose health URL answers 2xx within 3 s, largest context first.
+/// Seats from the warp seat list whose health URL answers 2xx within 3 s, largest model first
+/// (size read from the model name), then largest context.
 pub async fn live_seats(client: &reqwest::Client, seats_file: &str) -> Vec<Seat> {
     let Some(v) = std::fs::read_to_string(seats_file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
         return Vec::new();
@@ -305,8 +306,16 @@ pub async fn live_seats(client: &reqwest::Client, seats_file: &str) -> Vec<Seat>
             out.push((name.clone(), base, model.to_string(), s["context_window"].as_u64().unwrap_or(0)));
         }
     }
-    out.sort_by(|a, b| b.3.cmp(&a.3));
-    out
+    order_by_size(out)
+}
+
+/// Largest model first (parameter count in the name, e.g. "35b"), then largest context. Without
+/// grades this is the best guess at "most capable": on 2026-11-28 context-first picked a small
+/// model that returned nothing and then a 0.6B. Pure.
+pub fn order_by_size(mut seats: Vec<Seat>) -> Vec<Seat> {
+    let size = |m: &str| crate::policy::params_b(m).unwrap_or(0.0);
+    seats.sort_by(|a, b| size(&b.2).partial_cmp(&size(&a.2)).unwrap_or(std::cmp::Ordering::Equal).then(b.3.cmp(&a.3)));
+    seats
 }
 
 /// Skill text: `dirs` is a ':'-separated list searched in order; the first SKILL.md found wins.
@@ -329,6 +338,13 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("outputs/run1-step3.txt")).unwrap();
         assert_eq!(saved, long, "full output saved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biggest_model_first_without_grades() {
+        let seat = |m: &str, ctx: u64| ("s".to_string(), "http://x".to_string(), m.to_string(), ctx);
+        let out = order_by_size(vec![seat("inkling-2-mini", 65536), seat("Qwen3-0.6B-GGUF", 40960), seat("qwen3.6-35b-a3b", 0), seat("strand-rust-coder-14b", 24576)]);
+        assert_eq!(out.iter().map(|s| s.2.as_str()).collect::<Vec<_>>(), vec!["qwen3.6-35b-a3b", "strand-rust-coder-14b", "Qwen3-0.6B-GGUF", "inkling-2-mini"]);
     }
 
     #[test]

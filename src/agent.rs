@@ -689,7 +689,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut repeats = 0usize;
     // The agent's own checklist, shown back to it on long runs and at wrap-up.
     let mut plan = crate::extras::Plan::default();
-    // A model that fails twice is replaced by another live one (at most twice per run).
+    // A model that fails twice is replaced by another live one (at most three times per run).
     let mut wrote_memory = false;
     let mut switches = 0usize;
     let mut tried: Vec<String> = vec![model.clone()];
@@ -725,7 +725,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                     Err(e) => {
                         trace.push(json!({"step": step, "llm_error": e, "first_error": first}));
                         // Do not end the run because one model is down: continue on another live one.
-                        if switches < 2 {
+                        if switches < 3 {
                             if let Some((ep2, m2, label)) = next_fallback(client, cfg, tier, &tried, &req.room).await {
                                 switches += 1;
                                 tried.push(m2.clone());
