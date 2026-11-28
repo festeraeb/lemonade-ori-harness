@@ -16,8 +16,8 @@ const MAX_STEPS: u8 = 10;
 const MAX_ACTION_STEPS: u8 = 20;
 const MAX_EXTRA_POSTS: usize = 2;
 const MAX_HELPERS: usize = 5; // hard ceiling; runtime cap is cfg.max_agents.min(MAX_HELPERS)
-const OBSERVATION_CHARS: usize = 3000;
-const SKILL_CHARS: usize = 1500;
+// Skills carry the procedure an agent must follow; 1500 chars cut most of them off (2026-11-28).
+const SKILL_CHARS: usize = 6000;
 
 fn yes() -> bool {
     true
@@ -27,6 +27,10 @@ fn yes() -> bool {
 pub struct RunRequest {
     /// Name the run posts as, e.g. "ori-ops".
     pub agent: String,
+    /// True: answer at once with a ticket and run in the background (GET /agent/runs/<ticket>).
+    /// A caller that hangs up no longer cancels the run.
+    #[serde(default)]
+    pub detach: bool,
     pub room: String,
     /// What to do, in one or two sentences.
     pub goal: String,
@@ -170,7 +174,9 @@ fn skills_text(dir: &str, names: &[String]) -> String {
         .iter()
         .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .filter_map(|n| {
-            let t = std::fs::read_to_string(format!("{dir}/{n}/SKILL.md")).ok()?;
+            // `dir` may list several folders (a:b); ~/.agents/skills is always searched last.
+            let dirs = format!("{dir}:{}", crate::site::expand("~/.agents/skills"));
+            let t = crate::extras::find_skill(&dirs, n)?;
             let t: String = t.chars().take(SKILL_CHARS).collect();
             Some(format!("### skill: {n}\n{t}"))
         })
@@ -189,6 +195,10 @@ Rules:
 - If you were given a task id: first {{\"tool\": \"task\", \"args\": {{\"task_id\": \"…\", \"to\": \"claimed\", \"note\": \"<plan>\"}}}}, then \"in_progress\". Finish with \"ready_for_review\" (done and verified) or \"blocked\" (with the exact blocker).
 - NVIDIA NIM models (chat, code, vision, parse, embeddings) are used by API at {nim}/v1 (OpenAI-compatible; GET /v1/models lists them). \"Use a NIM\" means call it there; do not try to pull or host NIM containers unless the task says so.
 - Look before you change: read the file or the service state first. Back up a file before editing it (cp f f.bak-YYYYMMDD).
+- Before touching fleet services, models, storage or seats: memory_search the topic. The fleet's rules live there (for example: models move only by editing fleet-manifest.json, never a new systemd unit).
+- A job with more than two steps: write a plan first and keep it current.
+- A command that may run longer than ~10 minutes: job_start it, then job_status; a plain shell call is cut at its timeout.
+- Long output is shown head and tail; the middle is saved to a file named in the output; read_file it with offset/limit.
 - Verify every change with a command and report that command and its key output line. Never claim something you did not check.
 - Stay inside the task. Do not stop, restart or edit services, models or repos the task does not name; other agents and the operator use them.
 - Code changes in a git repo: never switch branches or commit in the shared checkout (others work in it). Make your own worktree: git -C <repo> worktree add {work}/<short-name> -b ori/<short-name>, change and test there, commit there, and say the branch in your final answer; a human merges. Or file a forge task (create_task with tags [\"forge\"] and a ```json {{repo, base_ref, files, test_cmd}} block).
@@ -196,8 +206,13 @@ Rules:
 
 Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"shell\", \"args\": {{\"cmd\": \"systemctl --user status foo\", \"timeout_secs\": 120}}}}
-  {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\"}}}}
-  {{\"tool\": \"write_file\", \"args\": {{\"path\": \"/abs/path\", \"content\": \"…\"}}}}
+  {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\", \"offset\": 1, \"limit\": 120}}}}   (offset/limit in lines, optional; lines come numbered)
+  {{\"tool\": \"edit_file\", \"args\": {{\"path\": \"/abs/path\", \"old\": \"exact text now in the file\", \"new\": \"replacement\"}}}}   (old must match exactly once; \"replace_all\": true for every match)
+  {{\"tool\": \"write_file\", \"args\": {{\"path\": \"/abs/path\", \"content\": \"…\"}}}}   (new files; prefer edit_file for changes)
+  {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}   (your checklist; you are reminded of it)
+  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"t440 gpu\"}}}}   (fleet notes: rules, layouts, past fixes; empty query = index)
+  {{\"tool\": \"job_start\", \"args\": {{\"cmd\": \"…\", \"max_secs\": 7200}}}}   (commands longer than ~10 min: builds, copies, downloads)
+  {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}
   {{\"tool\": \"task\", \"args\": {{\"task_id\": \"task-…\", \"to\": \"claimed|in_progress|ready_for_review|blocked\", \"note\": \"…\"}}}}
   {{\"tool\": \"board_messages\", \"args\": {{\"channel\": \"ops\", \"limit\": 20}}}}
   {{\"tool\": \"board_tasks\", \"args\": {{\"state\": \"queued\"}}}}
@@ -245,7 +260,10 @@ Rules:
 
 Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"shell\", \"args\": {{\"cmd\": \"df -h /\"}}}}
-  {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\"}}}}
+  {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\", \"offset\": 1, \"limit\": 120}}}}   (offset/limit in lines, optional)
+  {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"words\"}}}}   (fleet notes: rules, layouts, past fixes; empty query = index)
+  {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}
+  {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}   (a background job an action agent started)
   {{\"tool\": \"board_messages\", \"args\": {{\"channel\": \"ops\", \"limit\": 20}}}}
   {{\"tool\": \"board_tasks\", \"args\": {{\"state\": \"queued\"}}}}
   {{\"tool\": \"create_task\", \"args\": {{\"title\": \"…\", \"description\": \"…\", \"tags\": [\"ops\"]}}}}
@@ -281,12 +299,8 @@ fn obs_text(v: &Result<Value, String>) -> String {
             .unwrap_or_else(|| v.to_string()),
         Err(e) => format!("ERROR: {e}"),
     };
-    if s.chars().count() > OBSERVATION_CHARS {
-        let cut: String = s.chars().take(OBSERVATION_CHARS).collect();
-        format!("{cut}\n…(truncated)")
-    } else {
-        s
-    }
+    // Unclipped: checks need the whole text; the agent loop clips with head + tail and saves it.
+    s
 }
 
 fn now_ms() -> u128 {
@@ -344,10 +358,34 @@ pub fn seat_endpoint(seats_file: &str, name: &str) -> Result<Endpoint, String> {
     Ok(Endpoint::open(&base))
 }
 
+/// Another live model for a run whose model failed twice: a live warp seat (largest context
+/// first), then the NIM pool's fallback model (ORI_FALLBACK_MODEL). Action runs only switch to
+/// models that may act, so a failure never lowers the bar for privilege.
+async fn next_fallback(client: &reqwest::Client, cfg: &Config, tier: Tier, tried: &[String]) -> Option<(Endpoint, String, String)> {
+    for (seat, base, m, _) in crate::extras::live_seats(client, &cfg.seats_file).await {
+        if tried.iter().any(|t| t == &m) || (tier == Tier::Action && !crate::policy::action_allowed(&m, &cfg.action_models)) {
+            continue;
+        }
+        return Some((Endpoint::open(&base), m, format!("seat {seat}")));
+    }
+    let nim_model = std::env::var("ORI_FALLBACK_MODEL").unwrap_or_else(|_| "minimaxai/minimax-m3.1-flash".into());
+    if !cfg.nim_urls.is_empty() && !tried.iter().any(|t| t == &nim_model) {
+        return Some((Endpoint::open(&cfg.nim_urls[0]), nim_model, "NIM pool".into()));
+    }
+    None
+}
+
 /// Ask model-chooser for the best free model for `kinds`: (endpoint, model id).
 async fn choose_model(client: &reqwest::Client, cfg: &Config, kinds: &[String]) -> Result<(Endpoint, String), String> {
     if cfg.chooser_url.is_empty() {
-        return Err("upstream \"auto\" needs --chooser-url (model-chooser serve)".into());
+        // No chooser: take a live warp seat (largest context first). Ori should not care which
+        // models are loaded, only that one answers.
+        let seats = crate::extras::live_seats(client, &cfg.seats_file).await;
+        return seats
+            .into_iter()
+            .next()
+            .map(|(_, base, model, _)| (Endpoint::open(&base), model))
+            .ok_or_else(|| format!("upstream \"auto\": no chooser configured and no live seat in {}", cfg.seats_file));
     }
     let kinds = if kinds.is_empty() { "chat".to_string() } else { kinds.join(",") };
     let url = format!("{}/choose?n=1&kinds={}", cfg.chooser_url.trim_end_matches('/'), kinds);
@@ -562,13 +600,13 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let upstream_key = req.upstream.as_deref().unwrap_or("lemonade").to_string();
     // "auto" fixes one chosen endpoint and model for the run; others are checked once here and
     // "nim" rotates across the pool per step inside the loop.
-    let chosen = if upstream_key == "auto" {
+    let mut chosen = if upstream_key == "auto" {
         Some(choose_model(client, cfg, &req.kinds).await?)
     } else {
         resolve_upstream(&upstream_key, cfg, 0)?.key()?;
         None
     };
-    let model = match (&req.model, &chosen) {
+    let mut model = match (&req.model, &chosen) {
         (Some(m), _) => m.clone(),
         (None, Some((_, m))) => m.clone(),
         (None, None) => cfg.default_model.clone(),
@@ -636,6 +674,11 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut last_call: Option<(String, Value)> = None;
     let mut continued_with = String::new();
     let mut repeats = 0usize;
+    // The agent's own checklist, shown back to it on long runs and at wrap-up.
+    let mut plan = crate::extras::Plan::default();
+    // A model that fails twice is replaced by another live one (at most twice per run).
+    let mut switches = 0usize;
+    let mut tried: Vec<String> = vec![model.clone()];
 
     let mut llm_error: Option<String> = None;
     messages.push(json!({"role": "user", "content": format!(
@@ -643,7 +686,12 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     for step in 0..max_steps {
         if max_steps >= 4 && step == max_steps - 2 {
             messages.push(json!({"role": "user", "content":
-                "Two turns left. Wrap up now: if you hold a task, move it to ready_for_review or blocked with what is done and what is left, then give your final answer with what you found."}));
+                format!("Two turns left. Wrap up now: if you hold a task, move it to ready_for_review or blocked with what is done and what is left, then give your final answer with what you found.{}",
+                    plan.render().map(|p| format!("\n\n{p}")).unwrap_or_default())}));
+        } else if step > 0 && step % 5 == 0 {
+            if let Some(p) = plan.render() {
+                messages.push(json!({"role": "user", "content": format!("{p}\nKeep it current with the plan tool; mark steps done as you finish them.")}));
+            }
         }
         // One retry; a model that keeps failing ends the run with a transcript instead of an error.
         // Reasoning models spend tokens thinking before they answer, so leave them room.
@@ -662,6 +710,17 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                     Ok(r) => r,
                     Err(e) => {
                         trace.push(json!({"step": step, "llm_error": e, "first_error": first}));
+                        // Do not end the run because one model is down: continue on another live one.
+                        if switches < 2 {
+                            if let Some((ep2, m2, label)) = next_fallback(client, cfg, tier, &tried).await {
+                                switches += 1;
+                                tried.push(m2.clone());
+                                trace.push(json!({"step": step, "note": format!("model {model} failed twice ({}); continuing on {m2} ({label})", clip(&e, 160))}));
+                                chosen = Some((ep2, m2.clone()));
+                                model = m2;
+                                continue;
+                            }
+                        }
                         llm_error = Some(e);
                         break;
                     }
@@ -708,8 +767,9 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         }
         let tool = action.get("tool").and_then(|t| t.as_str()).unwrap_or("");
         let args = action.get("args").cloned().unwrap_or(json!({}));
-        // Small models loop on one call until the turns run out. An exact repeat is not run again.
-        if last_call.as_ref() == Some(&(tool.to_string(), args.clone())) {
+        // Small models loop on one call until the turns run out. An exact repeat is not run again
+        // (polling a background job is the one legitimate repeat).
+        if tool != "job_status" && last_call.as_ref() == Some(&(tool.to_string(), args.clone())) {
             repeats += 1;
             trace.push(json!({"step": step, "repeat_refused": tool, "args": args}));
             messages.push(json!({"role": "user", "content": format!(
@@ -768,9 +828,38 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                     .await
                     .map(|t| json!({"content": [{"type": "text", "text": t}]}))
             }
+            "edit_file" if tier == Tier::Action => mcp::call_tool("file_edit", &args, &env, client, tier).await,
+            "plan" => plan.set(&args).map(crate::extras::text),
+            "memory_search" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let dir = std::env::var("ORI_MEMORY_DIR").unwrap_or_else(|_| crate::site::expand("~/.claude/projects/-Code-projects/memory"));
+                crate::extras::memory_search(&dir, q, 25).map(crate::extras::text)
+            }
+            "job_start" if tier == Tier::Action => {
+                let cmd = args.get("cmd").and_then(Value::as_str).unwrap_or("").to_string();
+                let secs = args.get("max_secs").and_then(Value::as_u64).unwrap_or(7200).clamp(60, 6 * 3600);
+                if cmd.trim().is_empty() {
+                    Err("cmd is required".into())
+                } else {
+                    match crate::policy::check_action_command(&cmd) {
+                        Err(e) => Err(e),
+                        Ok(_) => crate::extras::job_start(&cmd, &format!("{}/jobs", cfg.runs_dir), crate::site::work_dir(), secs).map(|id| {
+                            crate::extras::text(format!(
+                                "started {id}; check it with {{\"tool\": \"job_status\", \"args\": {{\"id\": \"{id}\"}}}}. It keeps running after this run ends."
+                            ))
+                        }),
+                    }
+                }
+            }
+            "job_status" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(40) as usize;
+                crate::extras::job_status(&format!("{}/jobs", cfg.runs_dir), id, lines).map(crate::extras::text)
+            }
             other => Err(format!("unknown tool {other:?}")),
         };
-        let obs = obs_text(&result);
+        // Long output keeps its head and tail; the whole text is saved for read_file.
+        let obs = crate::extras::clip_observation(&obs_text(&result), &cfg.runs_dir, &run_id, step as usize);
         trace.push(json!({"step": step, "tool": tool, "args": args, "ok": result.is_ok(), "observation": obs}));
         messages.push(json!({"role": "user", "content": format!("Observation from {tool}:\n{obs}")}));
         live.write(&trace, &thoughts, "running");

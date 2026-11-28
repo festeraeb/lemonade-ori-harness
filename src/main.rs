@@ -2,6 +2,7 @@ mod agent;
 mod auth;
 mod bench;
 mod contract;
+mod extras;
 mod hardware;
 mod learn;
 mod llm;
@@ -14,7 +15,7 @@ mod ui;
 mod updater;
 
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::HeaderMap,
     http::StatusCode,
     response::{Html, IntoResponse, Response},
@@ -269,6 +270,7 @@ async fn main() -> anyhow::Result<()> {
         runs: Arc::new(tokio::sync::Semaphore::new(args.max_runs.max(1))),
         agents: Arc::new(tokio::sync::Semaphore::new(max_agents(args.max_agents))),
     });
+    sweep_abandoned(&site::expand(&args.runs_dir));
     if auth::Tokens::load(&site::expand(&args.token_file)).is_none() {
         warn!("no tokens in {}: /mcp and /agent/* will refuse every request", args.token_file);
     }
@@ -280,6 +282,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(handle_mcp))
         .route("/agent/run", post(handle_agent_run))
         .route("/agent/runs", get(handle_agent_runs))
+        .route("/agent/runs/:ticket", get(handle_agent_ticket))
         .route("/agent/lessons", get(handle_agent_lessons))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/models", get(handle_models))
@@ -359,6 +362,9 @@ async fn handle_agent_run(
     if let Err(e) = state.tier(&headers) {
         return e.into_response();
     }
+    if req.detach {
+        return start_detached(state, req);
+    }
     let Ok(_permit) = state.runs.clone().acquire_owned().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "shutting down"}))).into_response();
     };
@@ -369,6 +375,106 @@ async fn handle_agent_run(
             warn!("agent run failed: {e}");
             (StatusCode::BAD_GATEWAY, Json(json!({"status": "error", "error": e}))).into_response()
         }
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn write_json_atomic(path: &str, v: &Value) {
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Run in the background and answer with a ticket at once. The run no longer belongs to the HTTP
+/// connection: before this, a caller giving up (buzz_waker's 900 s timeout) dropped the handler
+/// and cancelled the run mid-step, so long tasks were thrown away and retried from scratch.
+fn start_detached(state: Arc<AppState>, req: agent::RunRequest) -> Response {
+    let ticket = format!("t{}-{}", epoch_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let dir = format!("{}/tickets", site::expand(&state.args.runs_dir));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = format!("{dir}/{ticket}.json");
+    let head = json!({"ticket": ticket, "agent": req.agent, "room": req.room, "goal": req.goal.chars().take(300).collect::<String>(), "started_ms": epoch_ms()});
+    let mut running = head.clone();
+    running["status"] = json!("running");
+    write_json_atomic(&path, &running);
+    info!("agent run (detached {ticket}): {} in #{}: {}", req.agent, req.room, req.goal.chars().take(120).collect::<String>());
+    tokio::spawn(async move {
+        let Ok(_permit) = state.runs.clone().acquire_owned().await else { return };
+        let mut out = head;
+        match agent::run(&state.agent_config(), &state.client, req).await {
+            Ok(v) => {
+                out["status"] = json!("done");
+                out["result"] = v;
+            }
+            Err(e) => {
+                warn!("detached run {} failed: {e}", out["ticket"]);
+                out["status"] = json!("error");
+                out["error"] = json!(e);
+            }
+        }
+        out["finished_ms"] = json!(epoch_ms());
+        write_json_atomic(&path, &out);
+    });
+    (StatusCode::ACCEPTED, Json(json!({"status": "started", "ticket": ticket}))).into_response()
+}
+
+/// State of a detached run: {"status": "running"} or {"status": "done", "result": <run record>}
+/// or {"status": "error", "error": "..."}; "abandoned" if Ori restarted while it ran.
+async fn handle_agent_ticket(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(ticket): Path<String>) -> Response {
+    if let Err(e) = state.tier(&headers) {
+        return e.into_response();
+    }
+    if !(ticket.starts_with('t') && ticket.len() < 40 && ticket.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "not a ticket"}))).into_response();
+    }
+    let path = format!("{}/tickets/{ticket}.json", site::expand(&state.args.runs_dir));
+    match std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": format!("no ticket {ticket}")}))).into_response(),
+    }
+}
+
+/// At startup nothing from the previous process is still running: live run files, running
+/// tickets and background jobs are marked abandoned so nobody waits on them (live files from
+/// 9 days back were still "running" on 2026-11-28).
+fn sweep_abandoned(runs_dir: &str) {
+    let note = "Ori restarted while this run was in progress";
+    let (mut runs, mut tickets) = (0usize, 0usize);
+    for e in std::fs::read_dir(format!("{runs_dir}/live")).into_iter().flatten().filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(mut v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            let id = v["run_id"].as_str().unwrap_or("unknown").to_string();
+            v["status"] = json!("abandoned");
+            v["note"] = json!(note);
+            let dest = format!("{runs_dir}/run-{id}.json");
+            if !std::path::Path::new(&dest).exists() {
+                write_json_atomic(&dest, &v);
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+        runs += 1;
+    }
+    for e in std::fs::read_dir(format!("{runs_dir}/tickets")).into_iter().flatten().filter_map(|e| e.ok()) {
+        let p = e.path();
+        if let Some(mut v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            if v["status"] == "running" {
+                v["status"] = json!("abandoned");
+                v["error"] = json!(note);
+                write_json_atomic(&p.to_string_lossy(), &v);
+                tickets += 1;
+            }
+        }
+    }
+    let jobs = extras::sweep_jobs(&format!("{runs_dir}/jobs"));
+    if runs + tickets + jobs > 0 {
+        info!("startup sweep: {runs} live runs, {tickets} tickets, {jobs} background jobs marked abandoned");
     }
 }
 

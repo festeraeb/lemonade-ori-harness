@@ -334,6 +334,22 @@ pub async fn call_tool(
                 Tier::Operator => path.to_string(),
             };
             let bytes = std::fs::read(&path).map_err(|e| format!("read error: {}", e))?;
+            // offset/limit (lines, 1-based): numbered lines, so big files can be paged.
+            let offset = args.get("offset").and_then(|v| v.as_u64());
+            let limit = args.get("limit").and_then(|v| v.as_u64());
+            if offset.is_some() || limit.is_some() {
+                let all = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = all.lines().collect();
+                let start = (offset.unwrap_or(1).max(1) - 1) as usize;
+                let n = limit.unwrap_or(200).clamp(1, 2000) as usize;
+                let end = (start + n).min(lines.len());
+                if start >= lines.len() {
+                    return Ok(text(format!("{path} has {} lines; offset {} is past the end", lines.len(), start + 1)));
+                }
+                let mut out: String = lines[start..end].iter().enumerate().map(|(i, l)| format!("{:>6}\t{l}\n", start + i + 1)).collect();
+                out.push_str(&format!("(lines {}-{end} of {} in {path})", start + 1, lines.len()));
+                return Ok(text(out));
+            }
             let cap = if tier == Tier::Agent { max.min(policy::MAX_OUTPUT) } else { max.max(1) };
             let mut content = String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]).to_string();
             if bytes.len() > cap {
@@ -360,6 +376,40 @@ pub async fn call_tool(
                     { "type": "text", "text": format!("Successfully written {} bytes to {}", content.len(), path) }
                 ]
             }))
+        }
+        // Exact-text replacement (action tier): safer than rewriting a whole file. `old` must match
+        // exactly once unless replace_all is set, so a vague edit cannot hit the wrong place.
+        "file_edit" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let old = args.get("old").and_then(|v| v.as_str()).unwrap_or("");
+            let new = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
+            let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+            if tier == Tier::Agent {
+                return Err("edit_file needs the action tier".into());
+            }
+            if tier == Tier::Action {
+                policy::check_action_path(path)?;
+            }
+            if !path.starts_with('/') {
+                return Err("use an absolute path".into());
+            }
+            if old.is_empty() {
+                return Err("old is empty; to create a file use write_file".into());
+            }
+            if old == new {
+                return Err("old and new are the same".into());
+            }
+            let cur = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+            let n = cur.matches(old).count();
+            if n == 0 {
+                return Err(format!("old text not found in {path}; read_file it and copy the exact text (whitespace counts)"));
+            }
+            if n > 1 && !all {
+                return Err(format!("old text matches {n} places in {path}; include more surrounding lines, or set replace_all"));
+            }
+            let updated = if all { cur.replace(old, new) } else { cur.replacen(old, new, 1) };
+            std::fs::write(path, &updated).map_err(|e| format!("write error: {e}"))?;
+            Ok(text(format!("Edited {path}: replaced {} occurrence(s)", if all { n } else { 1 })))
         }
         "hardware_status" => {
             let hw = crate::hardware::detect_hardware();

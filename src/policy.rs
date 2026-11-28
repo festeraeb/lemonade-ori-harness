@@ -162,12 +162,25 @@ const SECRET_MARKERS: &[&str] = &[
     "apikey", "api_key", "api-key", ".key", ".pem",
 ];
 
+/// A fleet memory note: a `.md` file directly in the memory folder (ORI_MEMORY_DIR). These are
+/// written to be shared (the fleet's credentials rule keeps secret values out of them), but they
+/// live under ~/.claude and some are named after rules ("credentials-rule.md"), so the markers
+/// below refused every one. Resolved paths only, so a symlink cannot smuggle another file in.
+fn is_memory_note(resolved: &std::path::Path) -> bool {
+    let dir = std::env::var("ORI_MEMORY_DIR").unwrap_or_else(|_| crate::site::expand("~/.claude/projects/-Code-projects/memory"));
+    let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+    resolved.parent() == Some(dir.as_path()) && resolved.extension().and_then(|e| e.to_str()) == Some("md")
+}
+
 /// Refuse paths that look like secrets. The path is resolved first, so a symlink cannot hide one.
 pub fn check_read_path(path: &str) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
         return Err("path is required".into());
     }
     let resolved = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    if is_memory_note(&resolved) {
+        return Ok(resolved);
+    }
     let lower = resolved.to_string_lossy().to_lowercase();
     if let Some(m) = SECRET_MARKERS.iter().find(|m| lower.contains(*m)) {
         return Err(format!("{path}: refused, looks like a secret (matches {m:?})"));
@@ -480,6 +493,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn memory_notes_readable_but_nothing_else_under_claude() {
+        let dir = std::env::temp_dir().join(format!("ori-memdir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("credentials-rule.md"), "rule").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        std::fs::write(dir.join("sub/deep.md"), "x").unwrap();
+        std::env::set_var("ORI_MEMORY_DIR", &dir);
+        assert!(check_read_path(dir.join("credentials-rule.md").to_str().unwrap()).is_ok(), "a note named after a rule is readable");
+        assert!(!is_memory_note(&std::fs::canonicalize(dir.join("notes.txt")).unwrap()), "only .md");
+        assert!(!is_memory_note(&std::fs::canonicalize(dir.join("sub/deep.md")).unwrap()), "only directly in the folder");
+        std::env::remove_var("ORI_MEMORY_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn secrets_refused_after_resolving() {
         let dir = std::env::temp_dir().join(format!("ori-policy-{}", std::process::id()));
