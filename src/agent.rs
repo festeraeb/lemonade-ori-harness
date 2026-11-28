@@ -133,6 +133,14 @@ fn valid_agent_name(n: &str) -> Result<(), String> {
 }
 
 /// The first balanced `{…}` in `text`, parsed. Braces inside strings are skipped.
+/// Whether an unparseable reply should be taken as the final answer: real prose (40+ characters,
+/// not a broken JSON attempt), and either the run is wrapping up or the previous reply was also
+/// unparseable. Pure.
+pub fn plain_final_ok(reply: &str, wrapping_up: bool, bad_before: u8) -> bool {
+    let t = reply.trim();
+    t.chars().count() >= 40 && !t.starts_with('{') && !t.contains("\"tool\"") && (wrapping_up || bad_before >= 1)
+}
+
 pub fn extract_json(text: &str) -> Option<Value> {
     let bytes = text.as_bytes();
     let mut start = text.find('{')?;
@@ -250,6 +258,7 @@ fn system_prompt(req: &RunRequest, skills: &str) -> String {
 Room purpose: {purpose}
 
 Rules:
+- One command per shell call: no `;`, `&&` or `$()` (a pipe `|` is fine). Each refused call still costs a turn.
 - You may only read and measure. Commands run without a shell from a read-only allowlist (ls, cat, grep, df, free, nvidia-smi --query-gpu, systemctl status, journalctl, git log/diff/status, curl to fleet addresses, …). Anything that changes the system is refused; propose it instead with create_task.
 - Code changes: create_task with tags [\"forge\"] and a description that explains the change and ends with exactly one block
   ```json
@@ -707,8 +716,16 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut llm_error: Option<String> = None;
     messages.push(json!({"role": "user", "content": format!(
         "You have {max_steps} turns in this run. Use them for the most useful part; if the job is bigger, report what you found and what is left.")}));
-    for step in 0..max_steps {
-        if max_steps >= 4 && step == max_steps - 2 {
+    // Look-ups (reading, searching, the plan) do not use up the turn budget, up to ORI_FREE_LOOKS
+    // (default 6): on 2026-11-28 most runs ended "no_final" after spending their turns paging files.
+    let free_looks: u8 = std::env::var("ORI_FREE_LOOKS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let mut looks: u8 = 0;
+    for step in 0..max_steps.saturating_add(free_looks) {
+        let limit = max_steps.saturating_add(looks.min(free_looks));
+        if step >= limit {
+            break;
+        }
+        if limit >= 4 && step == limit - 2 {
             messages.push(json!({"role": "user", "content":
                 format!("Two turns left. Wrap up now: if you hold a task, move it to ready_for_review or blocked with what is done and what is left, then give your final answer with what you found.{}",
                     plan.render().map(|p| format!("\n\n{p}")).unwrap_or_default())}));
@@ -754,14 +771,24 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         messages.push(json!({"role": "assistant", "content": reply.clone()}));
         thoughts.push(json!({"step": step, "at_ms": now_ms() as u64, "thought": clip(&reasoning, THOUGHT_CHARS), "reply": clip(&reply, THOUGHT_CHARS)}));
         live.write(&trace, &thoughts, "running");
-        let Some(action) = extract_json(&reply) else {
-            bad_replies += 1;
-            trace.push(json!({"step": step, "unparsed": reply}));
-            if bad_replies > 3 {
-                break; // four unusable replies in a row
+        let action = match extract_json(&reply) {
+            Some(a) => a,
+            // A plain-text reply in the last two turns, or the second one in a row, is taken as the
+            // final answer (no check, so it scores low) instead of losing the whole run: models
+            // often drop the JSON form exactly when they wrap up.
+            None if plain_final_ok(&reply, step + 2 >= limit, bad_replies) => {
+                trace.push(json!({"step": step, "note": "plain-text reply accepted as the final answer (not the required JSON)"}));
+                json!({"final": clip(reply.trim(), 1500), "kind": "note"})
             }
-            messages.push(json!({"role": "user", "content": "That was not a single JSON object. Do not write your reasoning; reply with exactly one JSON object as specified."}));
-            continue;
+            None => {
+                bad_replies += 1;
+                trace.push(json!({"step": step, "unparsed": reply}));
+                if bad_replies > 3 {
+                    break; // four unusable replies in a row
+                }
+                messages.push(json!({"role": "user", "content": "That was not a single JSON object. Do not write your reasoning; reply with exactly one JSON object as specified."}));
+                continue;
+            }
         };
         bad_replies = 0;
         if let Some(fin) = action.get("final") {
@@ -902,11 +929,57 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             }
             other => Err(format!("unknown tool {other:?}")),
         };
+        if result.is_ok() && matches!(tool, "read_file" | "memory_search" | "plan" | "job_status" | "model_grades" | "board_messages" | "board_tasks") {
+            looks = looks.saturating_add(1);
+        }
         // Long output keeps its head and tail; the whole text is saved for read_file.
         let obs = crate::extras::clip_observation(&obs_text(&result), &cfg.runs_dir, &run_id, step as usize);
         trace.push(json!({"step": step, "tool": tool, "args": args, "ok": result.is_ok(), "observation": obs}));
         messages.push(json!({"role": "user", "content": format!("Observation from {tool}:\n{obs}")}));
         live.write(&trace, &thoughts, "running");
+    }
+
+    // Out of turns with no answer: one last call that may only answer. Before this a run that
+    // used its final turn on a tool call was thrown away as "no_final" with everything it found.
+    if answer.is_none() && llm_error.is_none() && bad_replies <= 3 && trace.iter().any(|t| t.get("tool").is_some()) {
+        messages.push(json!({"role": "user", "content":
+            "No turns are left and tools are off. Reply now with your final answer as one JSON object: {\"final\": \"what you found, with the numbers\", \"kind\": \"result|finding|note|blocker\", \"check\": {\"cmd\": \"<a read-only command you already ran>\", \"expect\": \"<text from its output that is also in your answer>\"}}. Use only what the observations above show; say what is still unknown."}));
+        let ep = match &chosen {
+            Some((ep, _)) => Some(ep.clone()),
+            None => resolve_upstream(&upstream_key, cfg, 0).ok(),
+        };
+        if let Some(ep) = ep {
+            let key = ep.key().ok().flatten();
+            if let Ok((reply, _)) = llm::chat_keyed_full(client, &ep.url, key.as_deref(), &model, &messages, 1200, 0.2).await {
+                let action = extract_json(&reply).filter(|a| a.get("final").is_some()).or_else(|| {
+                    plain_final_ok(&reply, true, 0).then(|| json!({"final": clip(reply.trim(), 1500), "kind": "note"}))
+                });
+                if let Some(action) = action {
+                    let text = action["final"].as_str().unwrap_or("").trim().to_string();
+                    let kind = action.get("kind").and_then(|k| k.as_str()).filter(|k| KINDS.contains(k)).unwrap_or("note").to_string();
+                    trace.push(json!({"note": "final answer taken in an extra answer-only turn after the turn budget ran out"}));
+                    trace.push(json!({"final": text, "kind": kind, "post": !text.is_empty()}));
+                    check = match learn::Check::from_final(&action, &text) {
+                        Ok(None) => learn::CheckOutcome::None,
+                        Err(e) => learn::CheckOutcome::Invalid(e),
+                        Ok(Some(c)) => {
+                            let r = mcp::call_tool("shell_exec", &json!({"cmd": c.cmd, "timeout_secs": 60}), &env, client, Tier::Agent).await;
+                            let out = match &r {
+                                Ok(v) if v.get("isError").and_then(Value::as_bool) == Some(true) => learn::CheckOutcome::CouldNotRun(obs_text(&r).chars().take(160).collect()),
+                                Ok(_) if learn::check_passes(&obs_text(&r), &c.expect) => learn::CheckOutcome::Passed,
+                                Ok(_) => learn::CheckOutcome::Failed,
+                                Err(e) => learn::CheckOutcome::CouldNotRun(e.chars().take(160).collect()),
+                            };
+                            trace.push(json!({"check": {"cmd": c.cmd, "expect": c.expect, "outcome": format!("{out:?}")}}));
+                            out
+                        }
+                    };
+                    if !text.is_empty() {
+                        answer = Some((text, kind, true));
+                    }
+                }
+            }
+        }
     }
 
     if chosen.is_some() {
@@ -1164,6 +1237,21 @@ pub async fn served_model(
         return (served, Some(note));
     }
     (requested.to_string(), None)
+}
+
+#[cfg(test)]
+mod plain_final_tests {
+    use super::plain_final_ok;
+
+    #[test]
+    fn prose_is_a_final_only_when_wrapping_up_or_repeated() {
+        let prose = "The service failed because the tunnel address is stale; nothing was changed.";
+        assert!(!plain_final_ok(prose, false, 0), "first plain reply mid-run gets one reminder");
+        assert!(plain_final_ok(prose, true, 0), "at wrap-up it is the answer");
+        assert!(plain_final_ok(prose, false, 1), "second in a row is the answer");
+        assert!(!plain_final_ok("ok", true, 3), "too short to be an answer");
+        assert!(!plain_final_ok("{\"tool\": \"shell\", \"args\": {\"cmd\": \"ls\"", true, 1), "a broken tool call is not an answer");
+    }
 }
 
 #[cfg(test)]
