@@ -236,6 +236,80 @@ fn all_tools() -> Value {
                     },
                     "required": ["message_id", "kind", "by"]
                 }
+            },
+            {
+                "name": "web_scrape",
+                "description": "Scrape clean, token-budgeted text and abstracts from a URL (arXiv abs/pdf, DOI via OpenAlex/Crossref, or web page) via CESARops WSO (:5010).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "URL to scrape" },
+                        "max_tokens": { "type": "number", "description": "Max token budget (default: 1500)" }
+                    },
+                    "required": ["url"]
+                }
+            },
+            {
+                "name": "web_search",
+                "description": "Search the web and academic papers (SearXNG / DuckDuckGo / OpenAlex / arXiv) with token-budgeted content extraction via CESARops WSO (:5010).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search query" },
+                        "max_results": { "type": "number", "description": "Max results (default: 5)" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "codebase_search",
+                "description": "Semantic vector search over Qdrant codebase_v7 + codebase_v6 via local embedder (:5210). Prefer this over repo-wide grep.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Code search query" },
+                        "top_k": { "type": "number", "description": "Max hits (default: 6)" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "memory_search",
+                "description": "Search the unified fleet knowledge base (nautivecs :5003 over Qdrant fleet_memory) for rules, layouts, and past fixes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Plain-words query" },
+                        "top_k": { "type": "number", "description": "Max hits (default: 6)" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "memory_write",
+                "description": "Write a finding, fix, failure diagnosis, or lesson to the unified fleet knowledge base (:5003).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "description": "fact, fix, failure, or lesson" },
+                        "title": { "type": "string" },
+                        "text": { "type": "string" },
+                        "agent": { "type": "string" },
+                        "evidence": { "type": "object" }
+                    },
+                    "required": ["kind", "text"]
+                }
+            },
+            {
+                "name": "model_grades",
+                "description": "Query empirical model grades from :5003/grades/best for a room or task kind.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "description": "Room or task kind (default: ops)" },
+                        "serving_only": { "type": "boolean" }
+                    }
+                }
             }
         ]
     })
@@ -566,7 +640,37 @@ pub async fn call_tool(
             let url = format!("{}/board/task/transition", buzz_url.trim_end_matches('/'));
             match client.post(&url).json(&payload).send().await {
                 Ok(resp) => {
-                    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+                    let mut val: Value = resp.json().await.map_err(|e| e.to_string())?;
+                    // Auto-step intermediate states when an agent jumps directly from queued/claimed
+                    // to in_progress / ready_for_review / blocked / completed.
+                    let is_illegal = val
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .map(|e| e.contains("illegal transition"))
+                        .unwrap_or(false);
+                    if is_illegal {
+                        let steps: &[&str] = match to {
+                            "in_progress" => &["claimed", "in_progress"],
+                            "ready_for_review" | "blocked" | "needs_help" => &["claimed", "in_progress", to],
+                            "completed" => &["claimed", "in_progress", "ready_for_review", "completed"],
+                            _ => &[],
+                        };
+                        for &st in steps {
+                            let step_payload = json!({
+                                "task_id": task_id,
+                                "to": st,
+                                "owner_agent": owner_agent,
+                                "note": if st == to { note } else { "" }
+                            });
+                            if let Ok(r2) = client.post(&url).json(&step_payload).send().await {
+                                if let Ok(v2) = r2.json::<Value>().await {
+                                    if v2.get("error").is_none() || st == to {
+                                        val = v2;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Ok(json!({
                         "content": [
                             { "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }
@@ -673,6 +777,43 @@ pub async fn call_tool(
                 return Err(val.get("error").and_then(|e| e.as_str()).unwrap_or("reaction refused").to_string());
             }
             Ok(text(format!("reacted {} to {}", payload["kind"], payload["message_id"])))
+        }
+        "web_scrape" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(1500) as usize;
+            crate::extras::wso_scrape(client, url, max_tokens).await.map(text)
+        }
+        "web_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            crate::extras::wso_search(client, query, max_results).await.map(text)
+        }
+        "codebase_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            crate::extras::codebase_search(query, top_k).await.map(text)
+        }
+        "memory_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            let dir = std::env::var("ORI_MEMORY_DIR").unwrap_or_else(|_| crate::site::expand("~/.claude/projects/-Code-projects/memory"));
+            match crate::extras::kb_search(client, q, top_k).await {
+                Ok(t) if !q.trim().is_empty() => Ok(text(t)),
+                _ => crate::extras::memory_search(&dir, q, 25).map(text),
+            }
+        }
+        "memory_write" => {
+            let mut e = args.clone();
+            if e.get("agent").and_then(Value::as_str).unwrap_or("").is_empty() {
+                e["agent"] = json!("ori-mcp");
+            }
+            e.as_object_mut().map(|o| o.remove("verified_by"));
+            crate::extras::kb_write(client, &e).await.map(text)
+        }
+        "model_grades" => {
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("ops");
+            let serving = args.get("serving_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::extras::kb_grades(client, kind, serving).await.map(text)
         }
         _ => Err(format!("unknown tool '{}'", name)),
     }

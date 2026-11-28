@@ -142,6 +142,200 @@ pub fn plain_final_ok(reply: &str, wrapping_up: bool, bad_before: u8) -> bool {
 }
 
 pub fn extract_json(text: &str) -> Option<Value> {
+    let cleaned = strip_think_and_artifacts(text);
+    for candidate in [&cleaned, text] {
+        if let Some(v) = scan_first_balanced_json(candidate) {
+            return Some(normalize_ori_action(v));
+        }
+        let repaired = repair_ori_json(candidate);
+        if repaired != *candidate {
+            if let Some(v) = scan_first_balanced_json(&repaired) {
+                return Some(normalize_ori_action(v));
+            }
+        }
+    }
+    None
+}
+
+fn strip_think_and_artifacts(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for (open, close) in [("<think>", "</think>"), ("<reasoning>", "</reasoning>"), ("<thought>", "</thought>")] {
+        while let Some(i) = s.find(open) {
+            if let Some(j) = s[i + open.len()..].find(close) {
+                s.replace_range(i..i + open.len() + j + close.len(), "");
+            } else {
+                // Unclosed <think> block at start: keep only after the tag if JSON follows
+                s.replace_range(i..i + open.len(), "");
+                break;
+            }
+        }
+    }
+    s.replace("<|channel>thought", "")
+        .replace("<channel|>", "")
+        .replace("<|im_end|>", "")
+        .replace("<|im_start|>", "")
+}
+
+/// Deterministic JSON corrector (ported from Forge translator.rs + Nemotron/Qwen/Gemma tool fixes):
+/// - Fixes `"args": "key": "val"` (missing opening `{` after `"args":`, seen on Nemotron-120B).
+/// - Fixes `"name": "x", {"key": "val"}` (Qwen missing `"args":`).
+/// - Strips trailing commas before `}` or `]`.
+pub fn repair_ori_json(text: &str) -> String {
+    let mut s = text.trim().trim_start_matches('\u{feff}').to_string();
+    // 1. Nemotron pattern: `"args": "cmd": "..."` -> `"args": {"cmd": "..."}`
+    for key in ["\"args\"", "\"arguments\""] {
+        if let Some(pos) = s.find(key) {
+            let after_key = &s[pos + key.len()..];
+            let trimmed = after_key.trim_start();
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                let val_start = after_colon.trim_start();
+                // Starts with `"field":` instead of `{`
+                if val_start.starts_with('"') {
+                    if let Some(q_end) = val_start[1..].find('"') {
+                        let after_q = val_start[1 + q_end + 1..].trim_start();
+                        if after_q.starts_with(':') {
+                            let colon_offset = s.len() - after_colon.len();
+                            s.insert_str(colon_offset, " {");
+                            // Close the inserted brace before the outer `}` (or at end of line)
+                            if let Some(line_end) = s[colon_offset..].find('\n') {
+                                let idx = colon_offset + line_end;
+                                s.insert(idx, '}');
+                            } else {
+                                s.push('}');
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Trailing commas before `}` or `]`
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            match (esc, b) {
+                (true, _) => esc = false,
+                (false, b'\\') => esc = true,
+                (false, b'"') => in_str = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Normalize parsed JSON variants into Ori's canonical `{"tool": "...", "args": {...}}` or `{"final": "..."}`:
+/// - `{"name": "shell", "arguments": {...}}` -> `{"tool": "shell", "args": {...}}`
+/// - `{"tool": "final", "args": {"text": "...", "check": ...}}` -> `{"final": "...", "check": ...}`
+/// - `{"tool": "shell", "args": "uptime"}` -> `{"tool": "shell", "args": {"cmd": "uptime"}}`
+/// - `{"tool": "shell", "cmd": "uptime"}` (flat args) -> `{"tool": "shell", "args": {"cmd": "uptime"}}`
+pub fn normalize_ori_action(mut v: Value) -> Value {
+    let Some(obj) = v.as_object_mut() else { return v };
+    if !obj.contains_key("tool") && !obj.contains_key("final") {
+        if let Some(name) = obj.remove("name") {
+            obj.insert("tool".into(), name);
+        }
+    }
+    if !obj.contains_key("args") {
+        if let Some(arguments) = obj.remove("arguments") {
+            obj.insert("args".into(), arguments);
+        }
+    }
+    // Convert `{"tool": "final", ...}` into `{"final": "...", ...}`
+    if obj.get("tool").and_then(Value::as_str) == Some("final") {
+        obj.remove("tool");
+        let args = obj.remove("args").unwrap_or(Value::Null);
+        if let Some(s) = args.as_str() {
+            obj.insert("final".into(), json!(s));
+        } else if let Some(aobj) = args.as_object() {
+            let fin_txt = aobj
+                .get("final")
+                .or_else(|| aobj.get("text"))
+                .or_else(|| aobj.get("answer"))
+                .or_else(|| aobj.get("body"))
+                .or_else(|| aobj.get("note"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            // An empty final is not an answer: never invent one (11-28: a model that ran nothing
+            // "completed" a task). Leave neither tool nor final so the loop treats it as unusable.
+            let Some(fin_txt) = fin_txt else {
+                obj.clear();
+                return v;
+            };
+            obj.insert("final".into(), json!(fin_txt));
+            for (k, val) in aobj {
+                if !matches!(k.as_str(), "final" | "text" | "answer" | "body") && !obj.contains_key(k) {
+                    obj.insert(k.clone(), val.clone());
+                }
+            }
+        } else if !obj.contains_key("final") {
+            obj.clear();
+        }
+        return v;
+    }
+    // If `"args"` is a bare string (e.g. `{"tool": "shell", "args": "hostname"}`), wrap it in the tool's primary key.
+    if let (Some(tool), Some(Value::String(s))) = (
+        obj.get("tool").and_then(Value::as_str).map(str::to_string),
+        obj.get("args").cloned(),
+    ) {
+        let key = match tool.as_str() {
+            "shell" | "job_start" => "cmd",
+            "read_file" | "write_file" | "edit_file" => "path",
+            "web_scrape" => "url",
+            "memory_search" | "web_search" | "codebase_search" => "query",
+            "job_status" => "id",
+            "post" => "body",
+            "ask_helper" => "task",
+            _ => "cmd",
+        };
+        obj.insert("args".into(), json!({ key: s }));
+    }
+    // If `"tool"` is present without `"args"`, gather extra top-level keys into `"args"`.
+    if obj.contains_key("tool") && !obj.contains_key("args") {
+        let keys: Vec<String> = obj.keys().filter(|k| k.as_str() != "tool").cloned().collect();
+        if !keys.is_empty() {
+            let mut args_map = serde_json::Map::new();
+            for k in keys {
+                if let Some(val) = obj.remove(&k) {
+                    args_map.insert(k, val);
+                }
+            }
+            obj.insert("args".into(), Value::Object(args_map));
+        }
+    }
+    v
+}
+
+fn scan_first_balanced_json(text: &str) -> Option<Value> {
     let bytes = text.as_bytes();
     let mut start = text.find('{')?;
     loop {
@@ -162,7 +356,8 @@ pub fn extract_json(text: &str) -> Option<Value> {
                 b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text[start..=i]) {
+                        let slice = &text[start..=i];
+                        if let Ok(v) = serde_json::from_str::<Value>(slice) {
                             if v.is_object() {
                                 return Some(v);
                             }
@@ -175,6 +370,83 @@ pub fn extract_json(text: &str) -> Option<Value> {
         }
         start = start + 1 + text[start + 1..].find('{')?;
     }
+}
+
+/// Live endpoints of the injector seats (Hermes 3 8B, Gemma 4 26B) from the routing table the
+/// seat scout writes, so a moved seat is followed without a config change.
+fn injector_seats_from_routing() -> Vec<String> {
+    let path = std::env::var("ORI_WARP_SEATS").unwrap_or_else(|_| "/codebase/repos/cesaropsserver/var/warp-seats.json".into());
+    let Ok(raw) = std::fs::read_to_string(&path) else { return vec![] };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return vec![] };
+    let mut out = vec![];
+    for want in ["hermes-3-8b", "gemma-4-26b-a4b-it"] {
+        if let Some(obj) = v.as_object() {
+            for seat in obj.values() {
+                if seat["model_id"].as_str() == Some(want) {
+                    if let Some(ep) = seat["endpoint"].as_str() {
+                        let base = ep.trim_end_matches("/v1/chat/completions").trim_end_matches('/').to_string();
+                        if !out.contains(&base) {
+                            out.push(base);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Successful evidence-producing tool calls in a run so far (deterministic: counts trace rows).
+/// Board bookkeeping (task claim, post, plan) is not evidence of anything about the system.
+pub fn evidence_count(trace: &[Value]) -> usize {
+    trace
+        .iter()
+        .filter(|t| t["ok"] == true)
+        .filter(|t| !matches!(t["tool"].as_str().unwrap_or(""), "" | "task" | "post" | "plan" | "create_task"))
+        .count()
+}
+
+/// Thinker -> Injector/Normalizer role split (Forge pattern):
+/// When a thinker/worker model emits malformed JSON or prose mixed with a tool call that
+/// deterministic `extract_json` cannot parse, ask a fast local normalizer seat (`ORI_INJECTOR_URL`,
+/// default `http://127.0.0.1:8106` Hermes-3-8B or `:8113` Gemma-4-26B) to format the draft into
+/// a single valid Ori JSON object.
+async fn normalize_via_injector(client: &reqwest::Client, raw_reply: &str) -> Option<Value> {
+    let trimmed = raw_reply.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Off unless ORI_INJECTOR=1 or ORI_INJECTOR_URL is set: the deterministic repair above runs
+    // first, and a model rewriting a reply must not become a way around the evidence gate.
+    let urls: Vec<String> = match std::env::var("ORI_INJECTOR_URL") {
+        Ok(u) if !u.trim().is_empty() => vec![u.trim().trim_end_matches('/').to_string()],
+        _ if std::env::var("ORI_INJECTOR").ok().as_deref() == Some("1") => injector_seats_from_routing(),
+        _ => return None,
+    };
+    let sys = "You are the JSON Injector/Normalizer. Convert the assistant draft below into EXACTLY ONE valid JSON object for the Ori harness and nothing else.\n\
+               Allowed schemas:\n\
+               - Tool call: {\"tool\": \"shell|read_file|edit_file|write_file|web_scrape|web_search|codebase_search|memory_search|memory_write|model_grades|plan|task|post|board_messages|board_tasks|create_task|job_start|job_status\", \"args\": {...}}\n\
+               - Final answer: {\"final\": \"...\", \"kind\": \"result|finding|note|blocker\", \"check\": {\"cmd\": \"...\", \"expect\": \"...\"}}\n\
+               Output ONLY the JSON object.";
+    let msgs = vec![
+        json!({"role": "system", "content": sys}),
+        json!({"role": "user", "content": format!("Draft to normalize into one JSON object:\n{}", clip(trimmed, 2000))}),
+    ];
+    for ep in urls {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+             std::time::Duration::from_secs(12),
+            llm::chat_keyed(client, &ep, None, "auto", &msgs, 500, 0.0),
+        )
+        .await
+        {
+            if let Some(v) = extract_json(&out) {
+                if v.get("tool").is_some() || v.get("final").is_some() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn skills_text(dir: &str, names: &[String]) -> String {
@@ -221,6 +493,9 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}   (your checklist; you are reminded of it)
   {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"why does forge fail after a reboot\"}}}}   (the fleet knowledge base: rules, layouts, past fixes; ask in plain words)
   {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fix|failure|fact|lesson\", \"title\": \"…\", \"text\": \"what broke, the cause, the fix or blocker\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"the line that proves it\"}}}}}}   (what the next agent must know; no secrets; without evidence it is stored as unverified)
+  {{\"tool\": \"codebase_search\", \"args\": {{\"query\": \"paddler slot swap\", \"top_k\": 6}}}}   (semantic code search over Qdrant codebase_v7 + codebase_v6; prefer this over slow repo-wide grep)
+  {{\"tool\": \"web_scrape\", \"args\": {{\"url\": \"https://arxiv.org/abs/2611.33542\"}}}}   (clean abstract & text extractor via WSO :5010 for arXiv, DOIs via OpenAlex/Crossref, and web pages; use instead of curl on external sites)
+  {{\"tool\": \"web_search\", \"args\": {{\"query\": \"speculative decoding MoE\", \"max_results\": 5}}}}   (tokenized web & paper search via WSO :5010)
   {{\"tool\": \"model_grades\", \"args\": {{\"kind\": \"ops\", \"serving_only\": true}}}}   (which models have done best at a kind of job: a room name or a forge task class; ask before loading a model or filling a seat)
   {{\"tool\": \"job_start\", \"args\": {{\"cmd\": \"…\", \"max_secs\": 7200}}}}   (commands longer than ~10 min: builds, copies, downloads)
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}
@@ -275,6 +550,9 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\", \"offset\": 1, \"limit\": 120}}}}   (offset/limit in lines, optional)
   {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"plain-words question\"}}}}   (the fleet knowledge base: rules, layouts, past fixes)
   {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fact|failure|lesson\", \"title\": \"…\", \"text\": \"…\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"…\"}}}}}}   (something measured that the next agent needs; no secrets)
+  {{\"tool\": \"codebase_search\", \"args\": {{\"query\": \"paddler slot swap\", \"top_k\": 6}}}}   (semantic code search over Qdrant codebase_v7 + codebase_v6)
+  {{\"tool\": \"web_scrape\", \"args\": {{\"url\": \"https://arxiv.org/abs/2611.33542\"}}}}   (clean abstract & text extractor via WSO :5010 for arXiv, DOIs, and web pages)
+  {{\"tool\": \"web_search\", \"args\": {{\"query\": \"speculative decoding MoE\", \"max_results\": 5}}}}   (tokenized web & paper search via WSO :5010)
   {{\"tool\": \"model_grades\", \"args\": {{\"kind\": \"ops\", \"serving_only\": true}}}}   (which models have done best at a kind of job: a room name or a forge task class; ask before loading a model or filling a seat)
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}   (a background job an action agent started)
@@ -579,6 +857,13 @@ async fn publish(cfg: &Config, client: &reqwest::Client, req: &RunRequest, recor
         _ => ", no check",
     };
     let steps = record["steps"].as_array().map(|a| a.len()).unwrap_or(0);
+    // Deterministic label (11-28): a result or finding the harness could not prove is marked as such
+    // at the top, so nobody reads a claimed completion as done.
+    let text = if matches!(kind.as_str(), "result" | "finding") && outcome != "Passed" {
+        format!("[UNVERIFIED: harness check {}] {text}", if outcome == "None" { "missing" } else { outcome })
+    } else {
+        text
+    };
     let body = format!("{text}\n\n— {} ({}, {}, {steps} steps{checked}, run {}{})", req.agent, record["model"].as_str().unwrap_or("?"),
         record["tier"].as_str().unwrap_or("?"), record["run_id"].as_str().unwrap_or("?"), note.map(|n| format!("; {n}")).unwrap_or_default());
     let payload = json!({"sender": req.agent, "body": body, "channel": req.room, "kind": kind, "reply_to": req.trigger_id});
@@ -706,6 +991,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut last_call: Option<(String, Value)> = None;
     let mut continued_with = String::new();
     let mut repeats = 0usize;
+    let mut no_evidence_refusals = 0u8;
     // The agent's own checklist, shown back to it on long runs and at wrap-up.
     let mut plan = crate::extras::Plan::default();
     // A model that fails twice is replaced by another live one (at most three times per run).
@@ -771,7 +1057,14 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         messages.push(json!({"role": "assistant", "content": reply.clone()}));
         thoughts.push(json!({"step": step, "at_ms": now_ms() as u64, "thought": clip(&reasoning, THOUGHT_CHARS), "reply": clip(&reply, THOUGHT_CHARS)}));
         live.write(&trace, &thoughts, "running");
-        let action = match extract_json(&reply) {
+        let mut parsed = extract_json(&reply);
+        if parsed.is_none() && !plain_final_ok(&reply, step + 2 >= limit, bad_replies) {
+            if let Some(inj) = normalize_via_injector(client, &reply).await {
+                trace.push(json!({"step": step, "note": "reply normalized into JSON by local injector seat"}));
+                parsed = Some(inj);
+            }
+        }
+        let action = match parsed {
             Some(a) => a,
             // A plain-text reply in the last two turns, or the second one in a row, is taken as the
             // final answer (no check, so it scores low) instead of losing the whole run: models
@@ -794,6 +1087,17 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         if let Some(fin) = action.get("final") {
             let text = fin.as_str().unwrap_or("").trim().to_string();
             let kind = action.get("kind").and_then(|k| k.as_str()).filter(|k| KINDS.contains(k)).unwrap_or("note").to_string();
+            // Evidence gate (deterministic, 11-28): a result, finding or blocker needs at least one
+            // command that actually ran this run. One push back, then the run ends with no answer.
+            if matches!(kind.as_str(), "result" | "finding" | "blocker") && evidence_count(&trace) == 0 {
+                no_evidence_refusals += 1;
+                trace.push(json!({"step": step, "note": format!("final refused by the evidence gate ({no_evidence_refusals}): no command ran this run"), "refused_final": clip(&text, 600)}));
+                if no_evidence_refusals > 1 {
+                    break;
+                }
+                messages.push(json!({"role": "user", "content": "Refused: you have not run a single command in this run, so you cannot report results or blockers. Run the commands now (one tool call per reply) and answer only from their output."}));
+                continue;
+            }
             let post = action.get("post").and_then(|p| p.as_bool()).unwrap_or(true) && !text.is_empty();
             trace.push(json!({"step": step, "final": text, "kind": kind, "post": post}));
             check = match learn::Check::from_final(&action, &text) {
@@ -895,6 +1199,21 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                 let serving = args.get("serving_only").and_then(Value::as_bool).unwrap_or(false);
                 crate::extras::kb_grades(client, kind, serving).await.map(crate::extras::text)
             }
+            "web_scrape" => {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                let max_tokens = args.get("max_tokens").and_then(Value::as_u64).unwrap_or(1500) as usize;
+                crate::extras::wso_scrape(client, url, max_tokens).await.map(crate::extras::text)
+            }
+            "web_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(5) as usize;
+                crate::extras::wso_search(client, query, max_results).await.map(crate::extras::text)
+            }
+            "codebase_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(6) as usize;
+                crate::extras::codebase_search(query, top_k).await.map(crate::extras::text)
+            }
             "memory_write" => {
                 let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());
                 let mut e = args.clone();
@@ -929,7 +1248,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             }
             other => Err(format!("unknown tool {other:?}")),
         };
-        if result.is_ok() && matches!(tool, "read_file" | "memory_search" | "plan" | "job_status" | "model_grades" | "board_messages" | "board_tasks") {
+        if result.is_ok() && matches!(tool, "read_file" | "memory_search" | "codebase_search" | "web_scrape" | "web_search" | "plan" | "job_status" | "model_grades" | "board_messages" | "board_tasks") {
             looks = looks.saturating_add(1);
         }
         // Long output keeps its head and tail; the whole text is saved for read_file.
@@ -1097,7 +1416,57 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evidence_gate_counts_only_commands_that_ran() {
+        let tr = vec![
+            json!({"step": 0, "tool": "task", "ok": true}),
+            json!({"step": 1, "tool": "", "ok": false}),
+            json!({"step": 2, "repeat_refused": ""}),
+        ];
+        assert_eq!(evidence_count(&tr), 0, "a claim and empty calls are no evidence");
+        let mut tr2 = tr.clone();
+        tr2.push(json!({"step": 3, "tool": "shell", "ok": true}));
+        tr2.push(json!({"step": 4, "tool": "shell", "ok": false}));
+        assert_eq!(evidence_count(&tr2), 1);
+    }
+
+    #[test]
+    fn empty_final_is_never_turned_into_done() {
+        let v = normalize_ori_action(json!({"tool": "final", "args": {}}));
+        assert!(v.get("final").is_none() && v.get("tool").is_none(), "{v}");
+        let v = normalize_ori_action(json!({"tool": "final", "args": {"text": "  "}}));
+        assert!(v.get("final").is_none(), "{v}");
+        let v = normalize_ori_action(json!({"tool": "final", "args": {"text": "disk 71% full", "kind": "finding"}}));
+        assert_eq!(v["final"], "disk 71% full");
+    }
+
     use super::*;
+
+    #[test]
+    fn json_corrector_fixes_nemotron_and_qwen_shapes() {
+        // Nemotron-120B on 2026-11-28: `"args": "cmd": "..."` (missing the opening brace)
+        let a = extract_json(r#"{"tool": "shell", "args": "cmd": "hostname; whoami"}"#).expect("nemotron args shape");
+        assert_eq!(a["tool"], "shell");
+        assert_eq!(a["args"]["cmd"], "hostname; whoami");
+        // OpenAI-style name/arguments
+        let b = extract_json(r#"{"name": "read_file", "arguments": {"path": "/etc/hostname"}}"#).unwrap();
+        assert_eq!(b["tool"], "read_file");
+        assert_eq!(b["args"]["path"], "/etc/hostname");
+        // there is no tool named `final`: it is the final answer
+        let c = extract_json(r#"{"tool": "final", "args": {"text": "all done", "kind": "result"}}"#).unwrap();
+        assert_eq!(c["final"], "all done");
+        assert_eq!(c["kind"], "result");
+        // bare string args and flat args
+        let d = extract_json(r#"{"tool": "shell", "args": "uptime"}"#).unwrap();
+        assert_eq!(d["args"]["cmd"], "uptime");
+        let e = extract_json(r#"{"tool": "web_scrape", "url": "https://arxiv.org/abs/2611.33542"}"#).unwrap();
+        assert_eq!(e["args"]["url"], "https://arxiv.org/abs/2611.33542");
+        // think block and trailing comma
+        let f = extract_json("<think>let me plan {not json}</think>{\"tool\": \"plan\", \"args\": {\"items\": [\"a\",]},}").unwrap();
+        assert_eq!(f["tool"], "plan");
+        // prose with no object stays unparsed
+        assert!(extract_json("I will now check the logs.").is_none());
+    }
 
     #[test]
     fn seat_route() {

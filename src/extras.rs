@@ -391,6 +391,122 @@ pub fn find_skill(dirs: &str, name: &str) -> Option<String> {
     dirs.split(':').filter(|d| !d.is_empty()).find_map(|d| std::fs::read_to_string(format!("{}/{name}/SKILL.md", d.trim_end_matches('/'))).ok())
 }
 
+/// Base URL of the CESARops WSO (Web Search Oracle + arXiv/DOI/HTML scraper) service.
+pub fn wso_url() -> String {
+    std::env::var("ORI_WSO_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:5010".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Scrape a URL (arXiv abs/pdf, DOI via OpenAlex/Crossref, or general HTML) via WSO `:5010/scrape`.
+pub async fn wso_scrape(client: &reqwest::Client, url: &str, max_tokens: usize) -> Result<String, String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return Err("url is required".into());
+    }
+    let base = wso_url();
+    let v: Value = client
+        .post(format!("{base}/scrape"))
+        .timeout(Duration::from_secs(25))
+        .json(&json!({"url": u, "max_tokens": max_tokens.clamp(200, 6000)}))
+        .send()
+        .await
+        .map_err(|e| format!("WSO scrape unreachable at {base}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    if v["status"] == "ok" {
+        Ok(format!(
+            "[WSO scrape: {} (~{} tokens)]\n{}",
+            v["url"].as_str().unwrap_or(u),
+            v["tokens_est"].as_u64().unwrap_or(0),
+            v["content"].as_str().unwrap_or("")
+        ))
+    } else {
+        Err(v["error"].as_str().unwrap_or("scrape failed").to_string())
+    }
+}
+
+/// Search the web and academic papers (SearXNG / DuckDuckGo / OpenAlex / arXiv) via WSO `:5010/search`.
+pub async fn wso_search(client: &reqwest::Client, query: &str, max_results: usize) -> Result<String, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("query is required".into());
+    }
+    let base = wso_url();
+    let v: Value = client
+        .post(format!("{base}/search"))
+        .timeout(Duration::from_secs(30))
+        .json(&json!({"query": q, "max_results": max_results.clamp(1, 10), "max_tokens": 2000}))
+        .send()
+        .await
+        .map_err(|e| format!("WSO search unreachable at {base}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let rs = v["results"].as_array().cloned().unwrap_or_default();
+    if rs.is_empty() {
+        return Err(v["error"].as_str().unwrap_or("no search results").to_string());
+    }
+    let lines: Vec<String> = rs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let title = r["title"].as_str().unwrap_or("(untitled)");
+            let url = r["url"].as_str().unwrap_or("");
+            let body = r["content"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| r["snippet"].as_str())
+                .unwrap_or("");
+            format!(
+                "{}. {} ({})\n   {}",
+                i + 1,
+                title,
+                url,
+                body.chars().take(600).collect::<String>()
+            )
+        })
+        .collect();
+    Ok(format!("WSO results for {q:?}:\n{}", lines.join("\n\n")))
+}
+
+/// Semantic codebase search over Qdrant (`codebase_v7` + `codebase_v6`) via local embedder `:5210`.
+pub async fn codebase_search(query: &str, top_k: usize) -> Result<String, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("query is required".into());
+    }
+    let script = "/codebase/repos/cesaropsserver/scripts/search_codebase.py";
+    let top_s = top_k.clamp(1, 15).to_string();
+    let out = tokio::process::Command::new("python3")
+        .args([script, q, "--top", &top_s, "--json"])
+        .output()
+        .await
+        .map_err(|e| format!("search_codebase.py: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hits: Vec<Value> = serde_json::from_str(stdout.trim())
+        .map_err(|_| format!("search_codebase failed: {}", String::from_utf8_lossy(&out.stderr)))?;
+    if hits.is_empty() {
+        return Ok(format!("No codebase hits for {q:?}"));
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let fp = h["file_path"].as_str().unwrap_or("?");
+            let sl = h["start_line"].as_u64().unwrap_or(0);
+            let el = h["end_line"].as_u64().unwrap_or(0);
+            let sc = h["score"].as_f64().unwrap_or(0.0);
+            let col = h["collection"].as_str().unwrap_or("codebase");
+            let txt: String = h["text"].as_str().unwrap_or("").chars().take(360).collect();
+            format!("{}. [{}] {} (L{}-L{}, score {:.3})\n   {}", i + 1, col, fp, sl, el, sc, txt.replace('\n', "\n   "))
+        })
+        .collect();
+    Ok(format!("Codebase search hits for {q:?}:\n{}", lines.join("\n\n")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
