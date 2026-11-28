@@ -213,6 +213,7 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}   (your checklist; you are reminded of it)
   {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"why does forge fail after a reboot\"}}}}   (the fleet knowledge base: rules, layouts, past fixes; ask in plain words)
   {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fix|failure|fact|lesson\", \"title\": \"…\", \"text\": \"what broke, the cause, the fix or blocker\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"the line that proves it\"}}}}}}   (what the next agent must know; no secrets; without evidence it is stored as unverified)
+  {{\"tool\": \"model_grades\", \"args\": {{\"kind\": \"ops\", \"serving_only\": true}}}}   (which models have done best at a kind of job: a room name or a forge task class; ask before loading a model or filling a seat)
   {{\"tool\": \"job_start\", \"args\": {{\"cmd\": \"…\", \"max_secs\": 7200}}}}   (commands longer than ~10 min: builds, copies, downloads)
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}
   {{\"tool\": \"task\", \"args\": {{\"task_id\": \"task-…\", \"to\": \"claimed|in_progress|ready_for_review|blocked\", \"note\": \"…\"}}}}
@@ -265,6 +266,7 @@ Reply with exactly ONE JSON object per turn and nothing else:
   {{\"tool\": \"read_file\", \"args\": {{\"path\": \"/abs/path\", \"offset\": 1, \"limit\": 120}}}}   (offset/limit in lines, optional)
   {{\"tool\": \"memory_search\", \"args\": {{\"query\": \"plain-words question\"}}}}   (the fleet knowledge base: rules, layouts, past fixes)
   {{\"tool\": \"memory_write\", \"args\": {{\"kind\": \"fact|failure|lesson\", \"title\": \"…\", \"text\": \"…\", \"evidence\": {{\"cmd\": \"…\", \"output\": \"…\"}}}}}}   (something measured that the next agent needs; no secrets)
+  {{\"tool\": \"model_grades\", \"args\": {{\"kind\": \"ops\", \"serving_only\": true}}}}   (which models have done best at a kind of job: a room name or a forge task class; ask before loading a model or filling a seat)
   {{\"tool\": \"plan\", \"args\": {{\"items\": [{{\"step\": \"…\", \"done\": false}}]}}}}
   {{\"tool\": \"job_status\", \"args\": {{\"id\": \"job-…\"}}}}   (a background job an action agent started)
   {{\"tool\": \"board_messages\", \"args\": {{\"channel\": \"ops\", \"limit\": 20}}}}
@@ -364,8 +366,13 @@ pub fn seat_endpoint(seats_file: &str, name: &str) -> Result<Endpoint, String> {
 /// Another live model for a run whose model failed twice: a live warp seat (largest context
 /// first), then the NIM pool's fallback model (ORI_FALLBACK_MODEL). Action runs only switch to
 /// models that may act, so a failure never lowers the bar for privilege.
-async fn next_fallback(client: &reqwest::Client, cfg: &Config, tier: Tier, tried: &[String]) -> Option<(Endpoint, String, String)> {
-    for (seat, base, m, _) in crate::extras::live_seats(client, &cfg.seats_file).await {
+async fn next_fallback(client: &reqwest::Client, cfg: &Config, tier: Tier, tried: &[String], room: &str) -> Option<(Endpoint, String, String)> {
+    // Prefer the live model with the best grades for this room (knowledge base); else seat order.
+    let graded: Vec<String> = crate::extras::kb_grades_raw(client, room, true).await.ok()
+        .and_then(|v| v["best"].as_array().map(|a| a.iter().filter_map(|r| r["model"].as_str().map(String::from)).collect()))
+        .unwrap_or_default();
+    let seats = crate::extras::order_by_grades(crate::extras::live_seats(client, &cfg.seats_file).await, &graded);
+    for (seat, base, m, _) in seats {
         if tried.iter().any(|t| t == &m) || (tier == Tier::Action && !crate::policy::action_allowed(&m, &cfg.action_models)) {
             continue;
         }
@@ -716,7 +723,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                         trace.push(json!({"step": step, "llm_error": e, "first_error": first}));
                         // Do not end the run because one model is down: continue on another live one.
                         if switches < 2 {
-                            if let Some((ep2, m2, label)) = next_fallback(client, cfg, tier, &tried).await {
+                            if let Some((ep2, m2, label)) = next_fallback(client, cfg, tier, &tried, &req.room).await {
                                 switches += 1;
                                 tried.push(m2.clone());
                                 trace.push(json!({"step": step, "note": format!("model {model} failed twice ({}); continuing on {m2} ({label})", clip(&e, 160))}));
@@ -842,6 +849,11 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
                     Ok(t) if !q.trim().is_empty() => Ok(crate::extras::text(t)),
                     _ => crate::extras::memory_search(&dir, q, 25).map(crate::extras::text),
                 }
+            }
+            "model_grades" => {
+                let kind = args.get("kind").and_then(Value::as_str).unwrap_or(&req.room);
+                let serving = args.get("serving_only").and_then(Value::as_bool).unwrap_or(false);
+                crate::extras::kb_grades(client, kind, serving).await.map(crate::extras::text)
             }
             "memory_write" => {
                 let task_id = trace.iter().find_map(|t| (t["tool"] == "task").then(|| t["args"]["task_id"].as_str().map(str::to_string)).flatten());

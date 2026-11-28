@@ -172,6 +172,36 @@ pub async fn kb_write(client: &reqwest::Client, entry: &Value) -> Result<String,
     }
 }
 
+/// Model grades for a kind of job (an Ori room or a forge task class), best first, as text.
+pub async fn kb_grades(client: &reqwest::Client, kind: &str, serving_only: bool) -> Result<String, String> {
+    let v = kb_grades_raw(client, kind, serving_only).await?;
+    let rows = v["best"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return Ok(format!("no grades yet for kind {kind:?}; GET {}/grades/kinds lists the kinds that have grades", memory_url()));
+    }
+    let lines: Vec<String> = rows.iter().map(|r| format!("{} ({}): mean {} over {} runs{}", r["model"].as_str().unwrap_or("?"), r["source"].as_str().unwrap_or("?"),
+        r["mean"], r["runs"], if r["serving_now"] == true { ", serving now" } else { "" })).collect();
+    Ok(format!("Best models for {kind:?}, best first (sources use different scales; compare within a source):\n{}", lines.join("\n")))
+}
+
+pub async fn kb_grades_raw(client: &reqwest::Client, kind: &str, serving_only: bool) -> Result<Value, String> {
+    let base = memory_url();
+    if base.is_empty() {
+        return Err("knowledge base off".into());
+    }
+    client.get(format!("{base}/grades/best")).query(&[("kind", kind), ("n", "8"), ("serving", if serving_only { "1" } else { "0" })])
+        .timeout(Duration::from_secs(10)).send().await.map_err(|e| e.to_string())?
+        .json().await.map_err(|e| e.to_string())
+}
+
+/// Order live seats so the best-graded model for `kind` comes first; ungraded seats keep their
+/// order after the graded ones. Pure.
+pub fn order_by_grades(mut seats: Vec<Seat>, graded_best_first: &[String]) -> Vec<Seat> {
+    let pos = |m: &str| graded_best_first.iter().position(|g| g.eq_ignore_ascii_case(m)).unwrap_or(usize::MAX);
+    seats.sort_by_key(|s| pos(&s.2)); // stable
+    seats
+}
+
 fn job_paths(jobs_dir: &str, id: &str) -> (String, String) {
     (format!("{jobs_dir}/{id}.json"), format!("{jobs_dir}/{id}.log"))
 }
@@ -299,6 +329,13 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("outputs/run1-step3.txt")).unwrap();
         assert_eq!(saved, long, "full output saved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graded_seats_come_first() {
+        let seat = |m: &str| ("s".to_string(), "http://x".to_string(), m.to_string(), 0u64);
+        let out = order_by_grades(vec![seat("big"), seat("ungraded"), seat("Best")], &["best".into(), "big".into()]);
+        assert_eq!(out.iter().map(|s| s.2.as_str()).collect::<Vec<_>>(), vec!["Best", "big", "ungraded"]);
     }
 
     #[test]
