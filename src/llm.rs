@@ -85,7 +85,8 @@ pub async fn chat_keyed_full(
     }
     let resp = req
         .json(&body)
-        .timeout(std::time::Duration::from_secs(300))
+        // NIM seats can be slow when busy; waiting is fine (operator 11-28). ORI_LLM_TIMEOUT_SECS.
+        .timeout(std::time::Duration::from_secs(std::env::var("ORI_LLM_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(900)))
         .send()
         .await
         .map_err(|e| format!("{url}: {e}"))?;
