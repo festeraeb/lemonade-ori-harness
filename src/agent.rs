@@ -386,11 +386,14 @@ async fn next_fallback(client: &reqwest::Client, cfg: &Config, tier: Tier, tried
 }
 
 /// Ask model-chooser for the best free model for `kinds`: (endpoint, model id).
-async fn choose_model(client: &reqwest::Client, cfg: &Config, kinds: &[String]) -> Result<(Endpoint, String), String> {
+async fn choose_model(client: &reqwest::Client, cfg: &Config, kinds: &[String], room: &str) -> Result<(Endpoint, String), String> {
     if cfg.chooser_url.is_empty() {
-        // No chooser: take a live warp seat (largest context first). Ori should not care which
-        // models are loaded, only that one answers.
-        let seats = crate::extras::live_seats(client, &cfg.seats_file).await;
+        // No chooser: take a live warp seat, best-graded for this room first (knowledge base),
+        // then largest context. Ori should not care which models are loaded, only that one answers.
+        let graded: Vec<String> = crate::extras::kb_grades_raw(client, room, true).await.ok()
+            .and_then(|v| v["best"].as_array().map(|a| a.iter().filter_map(|r| r["model"].as_str().map(String::from)).collect()))
+            .unwrap_or_default();
+        let seats = crate::extras::order_by_grades(crate::extras::live_seats(client, &cfg.seats_file).await, &graded);
         return seats
             .into_iter()
             .next()
@@ -611,7 +614,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     // "auto" fixes one chosen endpoint and model for the run; others are checked once here and
     // "nim" rotates across the pool per step inside the loop.
     let mut chosen = if upstream_key == "auto" {
-        Some(choose_model(client, cfg, &req.kinds).await?)
+        Some(choose_model(client, cfg, &req.kinds, &req.room).await?)
     } else {
         resolve_upstream(&upstream_key, cfg, 0)?.key()?;
         None
