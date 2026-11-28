@@ -153,6 +153,74 @@ pub async fn kb_search(client: &reqwest::Client, query: &str, top_k: usize) -> R
     Ok(format!("{}\n(trust: verified > evidenced > unverified; \"note\" = a curated fleet note. Read a whole note: read_file <notes dir>/<file>)", lines.join("\n---\n")))
 }
 
+/// Goal-conditioned recall from `:5003` (`fleet_memory`) at the start of an Ori run, with one
+/// exploration slot (`explore: true`). Returns `(prompt_block, shown_entry_uuids)`.
+pub async fn kb_run_context(client: &reqwest::Client, room: &str, goal: &str, top_k: usize) -> Option<(String, Vec<String>)> {
+    let base = memory_url();
+    if base.is_empty() || goal.trim().is_empty() {
+        return None;
+    }
+    let query = format!("{room}: {}", goal.chars().take(280).collect::<String>());
+    let v: Value = client
+        .post(format!("{base}/memory/search"))
+        .timeout(Duration::from_secs(6))
+        .json(&json!({"query": query, "top_k": top_k, "explore": true}))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let rs = v["results"].as_array()?;
+    if rs.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    let mut lines = Vec::new();
+    for r in rs.iter().take(top_k) {
+        if let Some(id) = r["id"].as_str().filter(|s| !s.is_empty()) {
+            ids.push(id.to_string());
+        }
+        let kind = r["kind"].as_str().unwrap_or("note");
+        let status = r["status"].as_str().unwrap_or("note");
+        let exp = if r["exploring"] == true { ", exploring" } else { "" };
+        let snippet: String = r["content"].as_str().unwrap_or("").chars().take(320).collect();
+        lines.push(format!("- [{kind}/{status}{exp}] {}", snippet.replace('\n', " ")));
+    }
+    let block = format!(
+        "Relevant fleet knowledge base entries (`fleet_memory` :5003):\n{}\n",
+        lines.join("\n")
+    );
+    Some((block, ids))
+}
+
+/// Report a graded run's reward back to `:5003/memory/feedback` for every entry shown at run start.
+pub async fn kb_feedback(
+    client: &reqwest::Client,
+    ids: &[String],
+    reward: f64,
+    prior_mean: f64,
+    run_id: &str,
+    agent: &str,
+) {
+    let base = memory_url();
+    if base.is_empty() || ids.is_empty() || run_id.trim().is_empty() {
+        return;
+    }
+    let _ = client
+        .post(format!("{base}/memory/feedback"))
+        .timeout(Duration::from_secs(6))
+        .json(&json!({
+            "ids": ids,
+            "reward": reward,
+            "prior_mean": prior_mean,
+            "run_id": run_id,
+            "agent": agent,
+        }))
+        .send()
+        .await;
+}
+
 /// Write one knowledge-base entry. The service applies the write rule; its answer (or refusal
 /// reason) is returned as text for the agent.
 pub async fn kb_write(client: &reqwest::Client, entry: &Value) -> Result<String, String> {

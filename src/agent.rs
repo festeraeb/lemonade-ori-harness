@@ -649,7 +649,17 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let store = learn::Store::new(&cfg.learn_dir);
     let shown = store.select(&req.room);
     let room_mean = learn::Store::room_mean(&store.grades(), &req.room);
-    let learned = learn::prompt_block(&shown, &store.recent(&req.room, 5), room_mean);
+    let (kb_block, kb_ids_shown) = crate::extras::kb_run_context(client, &req.room, &req.goal, 4)
+        .await
+        .unwrap_or_else(|| (String::new(), Vec::new()));
+    let local_learned = learn::prompt_block(&shown, &store.recent(&req.room, 5), room_mean);
+    let learned = if kb_block.is_empty() {
+        local_learned
+    } else if local_learned.is_empty() {
+        kb_block
+    } else {
+        format!("{kb_block}\n{local_learned}")
+    };
     let prompt = if tier == Tier::Action { action_prompt(&req, &skills, cfg.nim_urls.first().map(String::as_str).unwrap_or("")) } else { system_prompt(&req, &skills) };
     // Cognitive contract (fleet state file): skipped on abliterated models, A/B-split, recorded.
     let coin = (uuid::Uuid::new_v4().as_u128() % 1_000_000) as f64 / 1_000_000.0;
@@ -968,13 +978,35 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             lessons_shown: shown.iter().map(|l| l.id.clone()).collect(), at_ms: now_ms(),
         };
         let added = store.record(g, lesson.clone()).unwrap_or_else(|e| { trace.push(json!({"note": format!("learning store: {e}")})); None });
-        grade_v = json!({"reward": reward, "reasons": reasons, "lesson": lesson.map(|l| l.0), "lesson_id": added});
+        if !kb_ids_shown.is_empty() {
+            crate::extras::kb_feedback(client, &kb_ids_shown, reward, room_mean, &run_id, &req.agent).await;
+        }
+        // Mirror proven positive-reward reflection lessons to :5003 (step 1 of two-way sync).
+        if let (Some((ref ltxt, ref lkind)), learn::CheckOutcome::Passed) = (&lesson, &check) {
+            if reward >= 1.0 && ltxt.chars().count() >= 20 {
+                let ck = trace.iter().rev().find_map(|t| t.get("check").cloned()).unwrap_or(Value::Null);
+                let prefix = if lkind == "avoid" { "[avoid]" } else { "[do]" };
+                let entry = json!({
+                    "title": format!("ori/{} lesson", req.room),
+                    "text": format!("{prefix} {ltxt}"),
+                    "kind": "lesson",
+                    "agent": req.agent,
+                    "model": served,
+                    "lane": format!("ori/{}", req.room),
+                    "evidence": {"cmd": ck["cmd"], "output": ck["expect"]},
+                    "verified_by": "ori-check",
+                });
+                let _ = crate::extras::kb_write(client, &entry).await;
+            }
+        }
+        grade_v = json!({"reward": reward, "reasons": reasons, "lesson": lesson.map(|l| l.0), "lesson_id": added, "kb_ids_credited": kb_ids_shown.len()});
     }
 
     let record = json!({
         "run_id": run_id, "agent": req.agent, "room": req.room, "goal": req.goal, "trigger_id": req.trigger_id,
         "model": served, "requested_model": model, "upstream": req.upstream.as_deref().unwrap_or("lemonade"), "tier": tier_name,
         "status": status, "grade": grade_v, "blocker_id": Value::Null, "lessons_shown": shown.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
+        "kb_ids_shown": kb_ids_shown,
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
         "post_wanted": answer.as_ref().is_some_and(|a| a.2),
         "check_outcome": check.label(), "continued_with": continued_with,
