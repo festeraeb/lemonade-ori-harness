@@ -142,19 +142,52 @@ pub fn plain_final_ok(reply: &str, wrapping_up: bool, bad_before: u8) -> bool {
 }
 
 pub fn extract_json(text: &str) -> Option<Value> {
+    extract_json_traced(text).map(|(v, _)| v)
+}
+
+/// Like `extract_json`, and says how much help the reply needed (the reformatter tally):
+/// "clean" = a valid Ori action as written; "normalized" = valid JSON in another shape
+/// (name/arguments, flat args, tool:"final"); "repaired" = think tags or broken JSON had to be
+/// fixed before it parsed. Deterministic: the same reply always gets the same level.
+pub fn extract_json_traced(text: &str) -> Option<(Value, &'static str)> {
+    if let Some(v) = scan_first_balanced_json(text) {
+        let n = normalize_ori_action(v.clone());
+        return Some(if n == v { (n, "clean") } else { (n, "normalized") });
+    }
     let cleaned = strip_think_and_artifacts(text);
     for candidate in [&cleaned, text] {
         if let Some(v) = scan_first_balanced_json(candidate) {
-            return Some(normalize_ori_action(v));
+            return Some((normalize_ori_action(v), "repaired"));
         }
         let repaired = repair_ori_json(candidate);
         if repaired != *candidate {
             if let Some(v) = scan_first_balanced_json(&repaired) {
-                return Some(normalize_ori_action(v));
+                return Some((normalize_ori_action(v), "repaired"));
             }
         }
     }
     None
+}
+
+/// Score for the model scorecard (kind "json_format", grader "ori-reformatter"): 1.0 when every
+/// reply was a valid Ori action as written, lower the more help it needed. Deterministic.
+pub fn format_score(reformat: &std::collections::BTreeMap<&'static str, u32>) -> f64 {
+    let n = |k: &str| *reformat.get(k).unwrap_or(&0) as f64;
+    let s = 1.0 - 0.25 * n("normalized") - 0.5 * n("repaired") - 1.0 * n("injector") - 1.5 * n("injector_failed");
+    s.max(-2.0)
+}
+
+/// One reformatter event: appended to `<runs_dir>/reformat-tally.jsonl` so we can see which
+/// models need the reformatter at all (operator 11-28: "record who it had to trigger on").
+fn record_reformat(runs_dir: &str, run_id: &str, model: &str, step: u32, level: &str) {
+    if runs_dir.is_empty() {
+        return;
+    }
+    let line = json!({"at_ms": now_ms() as u64, "run_id": run_id, "model": model, "step": step, "level": level});
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{runs_dir}/reformat-tally.jsonl")) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 fn strip_think_and_artifacts(raw: &str) -> String {
@@ -416,12 +449,13 @@ async fn normalize_via_injector(client: &reqwest::Client, raw_reply: &str) -> Op
     if trimmed.is_empty() {
         return None;
     }
-    // Off unless ORI_INJECTOR=1 or ORI_INJECTOR_URL is set: the deterministic repair above runs
-    // first, and a model rewriting a reply must not become a way around the evidence gate.
+    // Always on (operator 11-28: an always-on check tool; ORI_INJECTOR=0 turns it off). It runs only
+    // after the deterministic repair failed, every use is tallied, and its output still has to pass
+    // the evidence gate like any reply.
     let urls: Vec<String> = match std::env::var("ORI_INJECTOR_URL") {
         Ok(u) if !u.trim().is_empty() => vec![u.trim().trim_end_matches('/').to_string()],
-        _ if std::env::var("ORI_INJECTOR").ok().as_deref() == Some("1") => injector_seats_from_routing(),
-        _ => return None,
+        _ if std::env::var("ORI_INJECTOR").ok().as_deref() == Some("0") => return None,
+        _ => injector_seats_from_routing(),
     };
     let sys = "You are the JSON Injector/Normalizer. Convert the assistant draft below into EXACTLY ONE valid JSON object for the Ori harness and nothing else.\n\
                Allowed schemas:\n\
@@ -992,6 +1026,7 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
     let mut continued_with = String::new();
     let mut repeats = 0usize;
     let mut no_evidence_refusals = 0u8;
+    let mut reformat: std::collections::BTreeMap<&'static str, u32> = std::collections::BTreeMap::new();
     // The agent's own checklist, shown back to it on long runs and at wrap-up.
     let mut plan = crate::extras::Plan::default();
     // A model that fails twice is replaced by another live one (at most three times per run).
@@ -1057,9 +1092,24 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         messages.push(json!({"role": "assistant", "content": reply.clone()}));
         thoughts.push(json!({"step": step, "at_ms": now_ms() as u64, "thought": clip(&reasoning, THOUGHT_CHARS), "reply": clip(&reply, THOUGHT_CHARS)}));
         live.write(&trace, &thoughts, "running");
-        let mut parsed = extract_json(&reply);
-        if parsed.is_none() && !plain_final_ok(&reply, step + 2 >= limit, bad_replies) {
-            if let Some(inj) = normalize_via_injector(client, &reply).await {
+        let mut parsed = match extract_json_traced(&reply) {
+            Some((v, level)) => {
+                if level != "clean" {
+                    reformat.entry(level).and_modify(|n| *n += 1).or_insert(1);
+                    record_reformat(&cfg.runs_dir, &run_id, &model, step as u32, level);
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        // Deterministic repair could not read it: the injector seat always gets a try (also before a
+        // plain-text reply would be taken as the final), and every attempt is tallied.
+        if parsed.is_none() && !reply.trim().is_empty() {
+            let inj = normalize_via_injector(client, &reply).await;
+            let level = if inj.is_some() { "injector" } else { "injector_failed" };
+            reformat.entry(level).and_modify(|n| *n += 1).or_insert(1);
+            record_reformat(&cfg.runs_dir, &run_id, &model, step as u32, level);
+            if let Some(inj) = inj {
                 trace.push(json!({"step": step, "note": "reply normalized into JSON by local injector seat"}));
                 parsed = Some(inj);
             }
@@ -1401,10 +1451,20 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
         "kb_ids_shown": kb_ids_shown,
         "final": answer.as_ref().map(|a| a.0.clone()), "kind": answer.as_ref().map(|a| a.1.clone()),
         "post_wanted": answer.as_ref().is_some_and(|a| a.2),
-        "check_outcome": check.label(), "continued_with": continued_with,
+        "check_outcome": check.label(), "continued_with": continued_with, "reformat": reformat,
         "posted_id": Value::Null, "steps": trace, "thoughts": thoughts, "contract": contract_info,
     });
     let mut record = record;
+    // Scorecard (operator 11-28: the reformatter tally goes to the model scorecard in the knowledge
+    // base): one row per run that made at least one model call, so clean runs count too.
+    if !thoughts.is_empty() {
+        let base = crate::extras::memory_url();
+        if !base.is_empty() {
+            let row = json!({"model": served, "kind": "json_format", "grader": "ori-reformatter",
+                             "score": format_score(&reformat), "note": serde_json::to_string(&reformat).unwrap_or_default()});
+            let _ = client.post(format!("{base}/grades/record")).json(&row).timeout(std::time::Duration::from_secs(5)).send().await;
+        }
+    }
     if req.post {
         let (posted, blocker) = publish(cfg, client, &req, &record, None).await?;
         record["posted_id"] = json!(posted);
@@ -1416,6 +1476,24 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_score_rewards_clean_replies() {
+        let mut m = std::collections::BTreeMap::new();
+        assert_eq!(format_score(&m), 1.0);
+        m.insert("repaired", 1);
+        assert_eq!(format_score(&m), 0.5);
+        m.insert("injector", 3);
+        assert_eq!(format_score(&m), -2.0);
+    }
+
+    #[test]
+    fn reformat_levels_are_deterministic() {
+        assert_eq!(extract_json_traced(r#"{"tool": "shell", "args": {"cmd": "uptime"}}"#).unwrap().1, "clean");
+        assert_eq!(extract_json_traced(r#"{"name": "shell", "arguments": {"cmd": "uptime"}}"#).unwrap().1, "normalized");
+        assert_eq!(extract_json_traced("<think>plan</think>{\"tool\": \"shell\", \"cmd\": \"ls\",}").unwrap().1, "repaired");
+        assert!(extract_json_traced("I will check the disk now.").is_none());
+    }
+
     #[test]
     fn evidence_gate_counts_only_commands_that_ran() {
         let tr = vec![
