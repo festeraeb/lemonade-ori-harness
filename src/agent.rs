@@ -1119,7 +1119,9 @@ async fn run_one(cfg: &Config, client: &reqwest::Client, req: RunRequest) -> Res
             // A plain-text reply in the last two turns, or the second one in a row, is taken as the
             // final answer (no check, so it scores low) instead of losing the whole run: models
             // often drop the JSON form exactly when they wrap up.
-            None if plain_final_ok(&reply, step + 2 >= limit, bad_replies) => {
+            // A plain-text final is only taken when at least one command ran (11-29: gemma-4-e4b wrote
+            // prose about running a command, ran none, and three empty notes were posted).
+            None if plain_final_ok(&reply, step + 2 >= limit, bad_replies) && evidence_count(&trace) > 0 => {
                 trace.push(json!({"step": step, "note": "plain-text reply accepted as the final answer (not the required JSON)"}));
                 json!({"final": clip(reply.trim(), 1500), "kind": "note"})
             }
